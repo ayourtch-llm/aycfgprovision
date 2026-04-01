@@ -5,6 +5,11 @@ use indexmap::IndexMap;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
+// ─── Stage 7 constants ───────────────────────────────────────────────────────
+
+const COPY_MAX_RETRIES: u32 = 3;
+const COPY_RETRY_DELAY_SECS: u64 = 2;
+
 // ─── AddressMapCache ─────────────────────────────────────────────────────────
 
 pub struct AddressMapCache {
@@ -337,6 +342,99 @@ pub(crate) async fn connect_to_device(
         serial: serial.to_string(),
         source: last_error.unwrap_or(ayclic::CiscoIosError::NotConnected),
     })
+}
+
+// ─── Copy config to flash, MD5 verify, copy to startup-config ───────────────
+
+pub(crate) async fn copy_config_to_startup(
+    conn: &mut ayclic::CiscoIosConn,
+    config: &str,
+    copy_timeout_secs: u64,
+) -> Result<String, ProvisionError> {
+    // Step 1: Compute MD5
+    let md5 = ayclic::md5_hex_as_flash_content(config);
+
+    // Step 2: Flash filename
+    let flash_file = format!("_aycfgpush_{}.cfg", md5);
+
+    // Step 3: Local IP
+    let local_ip = ayclic::local_ip_for_target(conn.target())
+        .map_err(|e| ProvisionError::CopyToFlashFailed { source: e })?;
+
+    // Step 4: Start HTTP server
+    let (ip, port, _server_handle) = ayclic::start_config_http(
+        config.as_bytes().to_vec(),
+        &local_ip,
+        &flash_file,
+    ).await.map_err(|e| ProvisionError::CopyToFlashFailed { source: e })?;
+
+    // Step 5: Copy to flash with retries
+    let copy_cmd = format!("copy http://{}:{}/{} flash:{}", ip, port, flash_file, flash_file);
+    let mut last_error = None;
+    for attempt in 1..=COPY_MAX_RETRIES {
+        tracing::info!(attempt, "copying config to flash");
+        match tokio::time::timeout(
+            Duration::from_secs(copy_timeout_secs),
+            conn.run_cmd_chat(&copy_cmd, None),
+        ).await {
+            Ok(Ok(output)) => {
+                if output.contains("%Error") {
+                    tracing::debug!(attempt, "copy returned error: {}", output);
+                    last_error = Some(ayclic::CiscoIosError::HttpUploadError(output));
+                    if attempt < COPY_MAX_RETRIES {
+                        tokio::time::sleep(Duration::from_secs(COPY_RETRY_DELAY_SECS)).await;
+                    }
+                    continue;
+                }
+                tracing::info!("config copied to flash successfully");
+                last_error = None;
+                break;
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(attempt, error = %e, "copy command failed");
+                last_error = Some(e);
+                if attempt < COPY_MAX_RETRIES {
+                    tokio::time::sleep(Duration::from_secs(COPY_RETRY_DELAY_SECS)).await;
+                }
+            }
+            Err(_) => {
+                tracing::debug!(attempt, "copy timed out");
+                last_error = Some(ayclic::CiscoIosError::Timeout { accumulated: vec![] });
+                if attempt < COPY_MAX_RETRIES {
+                    tokio::time::sleep(Duration::from_secs(COPY_RETRY_DELAY_SECS)).await;
+                }
+            }
+        }
+    }
+    if let Some(e) = last_error {
+        return Err(ProvisionError::CopyToFlashFailed { source: e });
+    }
+
+    // Step 6: MD5 verify
+    let verify_output = conn.run_cmd(&format!("verify /md5 flash:{}", flash_file))
+        .await.map_err(|e| ProvisionError::CopyToFlashFailed { source: e })?;
+    let actual_md5 = ayclic::parse_verify_md5(&verify_output)
+        .ok_or_else(|| ProvisionError::Md5Mismatch {
+            expected: md5.clone(),
+            actual: format!("unparseable: {}", verify_output),
+        })?;
+    if actual_md5 != md5 {
+        return Err(ProvisionError::Md5Mismatch {
+            expected: md5,
+            actual: actual_md5,
+        });
+    }
+    tracing::info!("MD5 verified: {}", md5);
+
+    // Step 7: Copy to startup-config
+    conn.run_cmd_chat(
+        &format!("copy flash:{} startup-config", flash_file),
+        None,
+    ).await.map_err(|e| ProvisionError::CopyToStartupFailed { source: e })?;
+    tracing::info!("config copied to startup-config");
+
+    // Step 8: Return flash filename for later cleanup
+    Ok(flash_file)
 }
 
 // ─── provision_device ────────────────────────────────────────────────────────
@@ -915,6 +1013,55 @@ mod tests {
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0], "[2001:db8::1]:22");
         assert_eq!(attempts[1], "[2001:db8::1]:23");
+    }
+
+    // ── Stage 7: copy_config_to_startup tests ────────────────────────────────
+
+    #[test]
+    fn test_copy_constants() {
+        assert_eq!(COPY_MAX_RETRIES, 3);
+        assert_eq!(COPY_RETRY_DELAY_SECS, 2);
+    }
+
+    #[test]
+    fn test_flash_filename_format() {
+        let config = "hostname Test\ninterface Gi0/1\nend\n";
+        let md5 = ayclic::md5_hex_as_flash_content(config);
+        let flash_file = format!("_aycfgpush_{}.cfg", md5);
+        assert!(flash_file.starts_with("_aycfgpush_"));
+        assert!(flash_file.ends_with(".cfg"));
+        assert_eq!(md5.len(), 32); // MD5 hex is 32 chars
+    }
+
+    #[test]
+    fn test_md5_deterministic() {
+        let config = "hostname Router1\nend\n";
+        let md5_1 = ayclic::md5_hex_as_flash_content(config);
+        let md5_2 = ayclic::md5_hex_as_flash_content(config);
+        assert_eq!(md5_1, md5_2);
+    }
+
+    #[test]
+    fn test_md5_different_for_different_config() {
+        let config1 = "hostname Router1\nend\n";
+        let config2 = "hostname Router2\nend\n";
+        let md5_1 = ayclic::md5_hex_as_flash_content(config1);
+        let md5_2 = ayclic::md5_hex_as_flash_content(config2);
+        assert_ne!(md5_1, md5_2);
+    }
+
+    #[test]
+    fn test_parse_verify_md5_valid() {
+        let output = ".....\nverify /md5 (flash:test.cfg) = abcdef1234567890abcdef1234567890\n";
+        let md5 = ayclic::parse_verify_md5(output);
+        assert_eq!(md5, Some("abcdef1234567890abcdef1234567890".to_string()));
+    }
+
+    #[test]
+    fn test_parse_verify_md5_invalid() {
+        let output = "some garbage output\n";
+        let md5 = ayclic::parse_verify_md5(output);
+        assert_eq!(md5, None);
     }
 
     // ── Stage 6c: provision_device Step 0 tests ──────────────────────────────
