@@ -34,6 +34,8 @@ Single crate with both `[lib]` and `[[bin]]` targets. The library is the primary
 | ~~`similar`~~ | Not needed directly — use `aycfggen::unified_diff()` (see below) |
 | `thiserror` | Error types |
 | `indexmap` | Order-preserving maps — **all HashMaps in this project must be `IndexMap`** to ensure deterministic behavior |
+| `chrono` | Timestamp comparison for address map merging |
+| `rand` | Jitter for AddressMapCache refresh interval |
 
 ## CLI Arguments (binary crate)
 
@@ -198,7 +200,7 @@ pub enum ProvisionError {
 1. Run `show running-config` on the device.
 2. Normalize both configs using `aycfggen::normalize_for_comparison()`.
    - This strips bare `!` lines, aycfggen markers, trailing whitespace, and trailing blank lines.
-   - Additionally, **in aycfgpush** (not in `normalize_for_comparison()`), filter out `Last configuration change` / `NVRAM config last updated` / `Building configuration...` / `Current configuration :` header lines.
+   - Additionally, **in aycfgpush** (not in `normalize_for_comparison()`), filter out `Last configuration change` / `NVRAM config last updated` / `No configuration change since last restart` / `Building configuration...` / `Current configuration :` header lines.
 3. If normalized configs match, return `ProvisionResult::AlreadyCurrent` — **done, no reload**. (This applies in both normal and `dry_run` mode.)
 4. If configs differ and `dry_run` is true, compute a unified diff using `aycfggen::unified_diff()` and return `ProvisionResult::InitialMismatch { diff }` — **done, no push**.
 
