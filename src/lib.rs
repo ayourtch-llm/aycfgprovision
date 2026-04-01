@@ -285,8 +285,10 @@ pub fn normalize_config(text: &str) -> String {
         .lines()
         .filter(|line: &&str| {
             let lower = line.trim().to_lowercase();
+            // Strip leading "! " so prefixes match both bare and comment-prefixed forms
+            let check = lower.strip_prefix("! ").unwrap_or(&lower);
             // Filter known header/echo lines
-            if FILTER_PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+            if FILTER_PREFIXES.iter().any(|prefix| check.starts_with(prefix)) {
                 return false;
             }
             // Filter IOS prompt lines (e.g., "Router#", "HOSTNAME#")
@@ -1129,6 +1131,15 @@ mod tests {
         let result = normalize_config(input);
         assert!(!result.contains("Last configuration change"));
         assert!(result.contains("hostname Router1"));
+    }
+
+    #[test]
+    fn test_normalize_strips_bang_last_config_change() {
+        let input = "hostname Router1\n! Last configuration change at 12:34:56 UTC Mon Jan 1 2024\ninterface Gi0/1\nend\n";
+        let result = normalize_config(input);
+        assert!(!result.contains("Last configuration change"));
+        assert!(result.contains("hostname Router1"));
+        assert!(result.contains("interface Gi0/1"));
     }
 
     #[test]
