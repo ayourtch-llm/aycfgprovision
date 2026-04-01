@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use clap::Parser;
 use indexmap::IndexMap;
 use tracing_subscriber::EnvFilter;
@@ -30,42 +32,120 @@ async fn main() {
 
     let cli = Cli::parse();
 
-    // Parse and validate --device args, detecting duplicate serials
-    let mut device_map: IndexMap<String, String> = IndexMap::new();
+    // Parse --device args: split on first '='
+    let mut device_pairs: IndexMap<String, String> = IndexMap::new();
     for device_arg in &cli.devices {
         let parts: Vec<&str> = device_arg.splitn(2, '=').collect();
         if parts.len() != 2 {
             eprintln!(
-                "error: invalid --device value {:?}: expected SERIAL=CONFIG_URL",
+                "Error: invalid --device format '{}', expected SERIAL=CONFIG_URL",
                 device_arg
             );
             std::process::exit(1);
         }
         let serial = parts[0].to_string();
         let config_url = parts[1].to_string();
-        if device_map.insert(serial.clone(), config_url).is_some() {
-            eprintln!(
-                "error: duplicate serial {:?} in --device arguments",
-                serial
-            );
+        if device_pairs.contains_key(&serial) {
+            eprintln!("Error: duplicate serial '{}'", serial);
             std::process::exit(1);
+        }
+        device_pairs.insert(serial, config_url);
+    }
+
+    // Read credentials from env
+    let username = std::env::var("IOS_USERNAME").unwrap_or_else(|_| {
+        eprintln!("Error: IOS_USERNAME environment variable must be set");
+        std::process::exit(1);
+    });
+    let password = std::env::var("IOS_PASSWORD").unwrap_or_else(|_| {
+        eprintln!("Error: IOS_PASSWORD environment variable must be set");
+        std::process::exit(1);
+    });
+
+    // Create address map cache
+    let cache = match aycfgpush::AddressMapCache::new(
+        cli.address_map_urls.clone(),
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            eprintln!("Error: failed to initialize address map: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    // Spawn provisioning tasks with concurrency limit
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(cli.concurrency));
+    let mut handles = Vec::new();
+
+    for (serial, config_url) in device_pairs {
+        let sem = semaphore.clone();
+        let cache = cache.clone();
+        let username = username.clone();
+        let password = password.clone();
+        let dry_run = cli.dry_run;
+
+        let handle = tokio::spawn(async move {
+            let _permit = sem.acquire().await.unwrap();
+            let params = aycfgpush::ProvisionParams::new(
+                serial.clone(),
+                config_url,
+                cache,
+                username,
+                password,
+            );
+            // Set dry_run from CLI
+            let mut params = params;
+            params.dry_run = dry_run;
+
+            (serial, aycfgpush::provision_device(params).await)
+        });
+        handles.push(handle);
+    }
+
+    // Collect results
+    let mut all_ok = true;
+    for handle in handles {
+        match handle.await {
+            Ok((serial, result)) => match result {
+                Ok(aycfgpush::ProvisionResult::AlreadyCurrent) => {
+                    tracing::info!(serial = %serial, "config already current");
+                }
+                Ok(aycfgpush::ProvisionResult::InitialMismatch { diff }) => {
+                    tracing::info!(serial = %serial, "dry run: config differs");
+                    println!("{}", diff);
+                    all_ok = false;
+                }
+                Ok(aycfgpush::ProvisionResult::Success) => {
+                    tracing::info!(serial = %serial, "provisioning successful");
+                }
+                Ok(aycfgpush::ProvisionResult::Mismatch { diff }) => {
+                    tracing::warn!(serial = %serial, "config mismatch after provisioning");
+                    println!("{}", diff);
+                    all_ok = false;
+                }
+                Err(e) => {
+                    tracing::error!(serial = %serial, error = %e, "provisioning failed");
+                    eprintln!("Error [{}]: {}", serial, e);
+                    all_ok = false;
+                }
+            },
+            Err(e) => {
+                eprintln!("Error: task panicked: {}", e);
+                all_ok = false;
+            }
         }
     }
 
-    let username = std::env::var("IOS_USERNAME")
-        .expect("IOS_USERNAME environment variable must be set");
-    let password = std::env::var("IOS_PASSWORD")
-        .expect("IOS_PASSWORD environment variable must be set");
+    // Stop cache background refresh
+    cache.stop().await;
 
-    // Print parsed devices (stub)
-    for (serial, config_url) in &device_map {
-        tracing::info!(serial, config_url, "device");
+    // Exit code: 0 if all devices succeeded or were already current, 1 otherwise
+    if all_ok {
+        std::process::exit(0);
+    } else {
+        std::process::exit(1);
     }
-
-    tracing::info!(
-        concurrency = cli.concurrency,
-        dry_run = cli.dry_run,
-        address_map_urls = ?cli.address_map_urls,
-        "parsed CLI args"
-    );
 }
