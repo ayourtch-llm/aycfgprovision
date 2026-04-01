@@ -103,7 +103,9 @@ pub struct ProvisionParams {
     pub reboot_poll_interval_secs: u64,
     /// Overall timeout waiting for device to come back (default: 1200s).
     pub reboot_timeout_secs: u64,
-    /// Connection timeout for SSH/Telnet (default: 30s).
+    /// Overall connection establishment timeout for SSH/Telnet (default: 30s).
+    /// Note: a hardcoded 5s TCP connect sub-timeout is used to quickly skip
+    /// unreachable transport/IP combos before the full handshake.
     pub connect_timeout_secs: u64,
     /// Read/command timeout for SSH/Telnet (default: 60s).
     pub read_timeout_secs: u64,
@@ -246,7 +248,7 @@ Within the same session:
 ### Step 7: Post-Reboot Verification
 
 1. Reconnect to the device (using latest resolved IP from Step 6) with the same transport/credential strategy as Step 1.
-2. Verify the serial using `CiscoIosConn::verify_serial()`. If mismatch (wrong serial at this IP), **wait 60 seconds**, then **go back to Step 6 polling** (skip the 120s initial wait on re-entry). Do not abort — the address map cache will refresh and the correct IP will eventually resolve. Only abort on overall timeout.
+2. Verify the serial using `CiscoIosConn::verify_serial()`. If mismatch (wrong serial at this IP), **wait 60 seconds**, then **go back to Step 6 polling** (skip the 120s initial wait on re-entry). Steps 3-6 below are skipped on mismatch. Do not abort — the address map cache will refresh and the correct IP will eventually resolve. Only abort on overall timeout.
 3. Run `show running-config`.
 4. Normalize both the fetched desired config and the running config using `aycfggen::normalize_for_comparison()`, plus filtering timestamp lines.
 5. Clean up temp file: `delete /force flash:_aycfgpush_{md5}.cfg`.
@@ -267,6 +269,7 @@ Within the same session:
    - `Mismatch` → print diff to stdout, warn log noting mismatch, exit 1
    - `ProvisionError` → print error to stderr, exit 1
 4. Exit code is 0 only if **all** devices succeed or are already current.
+5. Exit code convention: exit 1 for `InitialMismatch` / `Mismatch` means "differences found" (like `diff(1)`), not "tool error." `ProvisionError` also exits 1 but is distinguished by stderr output.
 
 ## Logging
 
