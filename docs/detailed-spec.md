@@ -25,7 +25,7 @@ Single crate with both `[lib]` and `[[bin]]` targets. The library is the primary
 | `ayclic` | Cisco IOS connection (CiscoIosConn), transport, command execution, HTTP-serve + copy + MD5 verify pattern |
 | `aycallhome` | Device lookup — parse source list JSON to resolve serial → IP |
 | `ayurl` | Fetch config file from URL (file://, http://, https://, scp://, sftp://) |
-| `aycfggen` | `normalize_for_comparison()` for config diffing |
+| `aycfggen` | `normalize_for_comparison()` for config normalization, `unified_diff()` for diff output |
 | `ayping` | ICMP ping for reboot detection |
 | `tokio` | Async runtime (full features) |
 | `tracing` / `tracing-subscriber` | Structured logging with env-filter |
@@ -185,7 +185,7 @@ pub enum ProvisionError {
 
 ### Step 2: Fetch and Validate Config
 
-1. Fetch the desired configuration from `--config-url` via `ayurl`.
+1. Fetch the desired configuration from the config URL (from the `--device` pair) via `ayurl`.
 2. Sanity-check the fetched content before proceeding. **Abort** if any check fails:
    - Content is non-empty.
    - Content is not HTML/XML (reject if it starts with `<` or contains `<html`/`<!DOCTYPE`).
@@ -197,7 +197,8 @@ pub enum ProvisionError {
 2. Normalize both configs using `aycfggen::normalize_for_comparison()`.
    - This strips bare `!` lines, aycfggen markers, trailing whitespace, and trailing blank lines.
    - Additionally, **in aycfgpush** (not in `normalize_for_comparison()`), filter out `Last configuration change` / `NVRAM config last updated` / `Building configuration...` / `Current configuration :` header lines.
-3. If normalized configs match, return `ProvisionResult::AlreadyCurrent` — **done, no reload**.
+3. If normalized configs match, return `ProvisionResult::AlreadyCurrent` — **done, no reload**. (This applies in both normal and `dry_run` mode.)
+4. If configs differ and `dry_run` is true, compute a unified diff using `aycfggen::unified_diff()` and return `ProvisionResult::InitialMismatch { diff }` — **done, no push**.
 
 > **Note:** The desired config is expected to be in IOS-normalized form (as IOS would render it in `show running-config`). Comparison diffs may reveal normalization gaps to address iteratively.
 
@@ -232,7 +233,7 @@ Within the same session:
 
 ### Step 6: Wait for Reboot
 
-1. Wait 120 seconds (initial boot time).
+1. Wait 120 seconds (initial boot time). This initial wait is skipped on re-entry from Step 7 (serial mismatch retry).
 2. Poll loop (30-second interval, 1200-second overall timeout, **abort** if exceeded):
    a. Re-resolve the device's IP from `AddressMapCache::lookup()` (the cache refreshes automatically every 1-2 minutes — the device may come back with a different IP after reboot).
    b. Use the latest resolved IP (IPv6 preferred, IPv4 fallback).
@@ -247,9 +248,9 @@ Within the same session:
 1. Reconnect to the device (using latest resolved IP from Step 6) with the same transport/credential strategy as Step 1.
 2. Verify the serial using `CiscoIosConn::verify_serial()`. If mismatch (wrong serial at this IP), **wait 60 seconds**, then **go back to Step 6 polling** (skip the 120s initial wait on re-entry). Do not abort — the address map cache will refresh and the correct IP will eventually resolve. Only abort on overall timeout.
 3. Run `show running-config`.
-3. Normalize both the fetched desired config and the running config using `aycfggen::normalize_for_comparison()`, plus filtering timestamp lines.
-4. Clean up temp file: `delete /force flash:_aycfgpush_{md5}.cfg`.
-5. Compare:
+4. Normalize both the fetched desired config and the running config using `aycfggen::normalize_for_comparison()`, plus filtering timestamp lines.
+5. Clean up temp file: `delete /force flash:_aycfgpush_{md5}.cfg`.
+6. Compare:
    - If they match: return `ProvisionResult::Success`.
    - If they differ: compute a unified diff using `aycfggen::unified_diff(a, b)` and return `ProvisionResult::Mismatch { diff }`.
 
@@ -300,4 +301,4 @@ Tests should use appropriate mocking/stubbing for device interaction. `mockios` 
 - SSH key authentication and multi-hop `ConnectionPath` support.
 - Structured diff output (beyond line-by-line).
 - Progress callback trait (similar to ayiosupdate's `UpgradeProgressCallback`).
-- Per-device config URL mapping (currently all devices get the same config URL).
+- Config URL mapping file (batch provisioning from a manifest instead of individual `--device` args).
