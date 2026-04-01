@@ -26,11 +26,14 @@ Single crate with both `[lib]` and `[[bin]]` targets. The library is the primary
 | `aycallhome` | Device lookup — parse source list JSON to resolve serial → IP |
 | `ayurl` | Fetch config file from URL (file://, http://, https://, scp://, sftp://) |
 | `aycfggen` | `normalize_for_comparison()` for config diffing |
+| `ayping` | ICMP ping for reboot detection |
 | `tokio` | Async runtime (full features) |
 | `tracing` / `tracing-subscriber` | Structured logging with env-filter |
 | `clap` | CLI argument parsing with env var support |
 | ~~`md-5` / `digest`~~ | Not needed — use `ayclic::md5_hex_as_flash_content()` |
+| `similar` | Unified diff generation (same as aycfggen) |
 | `thiserror` | Error types |
+| `indexmap` | Order-preserving maps — **all HashMaps in this project must be `IndexMap`** to ensure deterministic behavior |
 
 ## CLI Arguments (binary crate)
 
@@ -39,9 +42,10 @@ aycfgpush \
   --device <SERIAL>=<CONFIG_URL>   # Device serial + config URL pair (can repeat)
   --address-map-url <URL>          # URL(s) to aycallhome Device JSON lists (can repeat)
   --concurrency <N>                # Max simultaneous provisioning operations (default: 1)
+  --dry-run                        # Stop after idempotency check; report match/mismatch without pushing
 ```
 
-If the same serial appears in multiple `--address-map-url` sources, the entry with the latest timestamp (`last_seen_ipv4` / `last_seen_ipv6`) wins. If the same serial is specified in multiple `--device` args, **abort** before running anything.
+The `--device` value is split on the first `=` only (`splitn(2, '=')`), so config URLs containing `=` (e.g., query parameters) are supported. If the same serial is specified in multiple `--device` args, **abort** before running anything.
 
 ### Environment Variables
 
@@ -55,6 +59,25 @@ Port override env vars (future): `IOS_SSH_PORT`, `IOS_TELNET_PORT` — not imple
 
 ## Library API
 
+### AddressMapCache
+
+A shared, periodically-refreshing cache of device address maps. Created once by the binary and passed to all provisioning tasks.
+
+```rust
+/// Shared address map that refreshes from URLs every 1-2 minutes.
+/// Thread-safe — can be shared across concurrent provisioning tasks.
+pub struct AddressMapCache { /* ... */ }
+
+impl AddressMapCache {
+    /// Create and start background refresh task.
+    pub async fn new(urls: Vec<String>, refresh_interval: Duration) -> Result<Self, ProvisionError>;
+    /// Look up a device by serial. Returns the entry with the latest timestamp.
+    pub async fn lookup(&self, serial: &str) -> Option<aycallhome::Device>;
+    /// Stop the background refresh task.
+    pub async fn stop(&self);
+}
+```
+
 ### Core function
 
 ```rust
@@ -67,20 +90,23 @@ pub async fn provision_device(params: ProvisionParams) -> Result<ProvisionResult
 pub struct ProvisionParams {
     pub serial: String,
     pub config_url: String,
-    pub address_map_urls: Vec<String>,
+    pub address_map: Arc<AddressMapCache>,
     pub username: String,
     pub password: String,
     /// Per-attempt timeout for copy to flash (default: 120s).
     pub copy_timeout_secs: u64,
     /// Initial wait before polling after reload (default: 120s).
     pub reboot_initial_wait_secs: u64,
-    /// Interval between TCP probe attempts (default: 30s).
+    /// Interval between poll attempts (default: 30s).
     pub reboot_poll_interval_secs: u64,
     /// Overall timeout waiting for device to come back (default: 1200s).
     pub reboot_timeout_secs: u64,
-    /// Connection/read timeout for SSH/Telnet (default: 30s/60s).
+    /// Connection timeout for SSH/Telnet (default: 30s).
     pub connect_timeout_secs: u64,
+    /// Read/command timeout for SSH/Telnet (default: 60s).
     pub read_timeout_secs: u64,
+    /// If true, stop after idempotency check (Step 3) — report match/mismatch without pushing.
+    pub dry_run: bool,
 }
 ```
 
@@ -100,27 +126,30 @@ pub enum ProvisionResult {
 ### ProvisionError
 
 ```rust
+#[derive(Debug, thiserror::Error)]
 pub enum ProvisionError {
-    /// Serial not found in any device-url source.
+    #[error("Device not found in any address map: {serial}")]
     DeviceNotFound { serial: String },
-    /// No IP address (v4 or v6) available for the device.
+    #[error("No IP address (v4 or v6) available for device: {serial}")]
     NoAddress { serial: String },
-    /// Could not connect to device (all transport/IP combos failed).
-    ConnectionFailed { serial: String, source: Box<dyn Error> },
-    /// Device serial doesn't match expected.
+    #[error("Could not connect to device {serial}: {source}")]
+    ConnectionFailed { serial: String, source: ayclic::CiscoIosError },
+    #[error("Serial mismatch: expected {expected}, got {actual}")]
     SerialMismatch { expected: String, actual: String },
-    /// Failed to fetch desired config from URL.
-    ConfigFetchFailed { url: String, source: Box<dyn Error> },
-    /// HTTP copy to flash failed after retries.
-    CopyToFlashFailed { detail: String },
-    /// MD5 verification of flash file failed.
+    #[error("Failed to fetch config from {url}: {detail}")]
+    ConfigFetchFailed { url: String, detail: String },
+    #[error("Config sanity check failed: {detail}")]
+    ConfigSanityFailed { detail: String },
+    #[error("Copy to flash failed: {source}")]
+    CopyToFlashFailed { source: ayclic::CiscoIosError },
+    #[error("MD5 verification failed: expected {expected}, got {actual}")]
     Md5Mismatch { expected: String, actual: String },
-    /// copy flash:... startup-config failed.
-    CopyToStartupFailed { detail: String },
-    /// Device did not come back within timeout after reload.
+    #[error("Copy to startup-config failed: {source}")]
+    CopyToStartupFailed { source: ayclic::CiscoIosError },
+    #[error("Device {serial} did not come back within {timeout_secs}s")]
     RebootTimeout { serial: String, timeout_secs: u64 },
-    /// Could not reconnect after reboot.
-    PostRebootConnectionFailed { serial: String, source: Box<dyn Error> },
+    #[error("Could not reconnect to {serial} after reboot: {source}")]
+    PostRebootConnectionFailed { serial: String, source: ayclic::CiscoIosError },
 }
 ```
 
@@ -128,10 +157,8 @@ pub enum ProvisionError {
 
 ### Step 0: Resolve Device IP
 
-1. Load device lists from all `--address-map-url` URLs using `aycallhome::load_devices()`.
-2. If the same serial appears in multiple sources, keep the entry with the latest timestamp (`last_seen_ipv4` / `last_seen_ipv6`).
-3. Find the device entry matching the given serial number. Abort if not found.
-4. Prefer `last_ipv6` if available, fall back to `last_ipv4`. Abort if neither is present.
+1. Look up the device by serial via `AddressMapCache::lookup()`. Abort if not found.
+2. Prefer `last_ipv6` if available, fall back to `last_ipv4`. Abort if neither is present.
 
 ### Step 1: Connect and Verify Serial
 
@@ -152,7 +179,7 @@ pub enum ProvisionError {
 2. Sanity-check the fetched content before proceeding. **Abort** if any check fails:
    - Content is non-empty.
    - Content is not HTML/XML (reject if it starts with `<` or contains `<html`/`<!DOCTYPE`).
-   - Content contains at least some recognizable IOS config patterns (e.g., `hostname`, `interface`, or `end`).
+   - Content contains all of the following IOS config markers: a line starting with `hostname `, at least one line starting with `interface `, and a line that is exactly `end`.
 
 ### Step 3: Idempotency Check
 
@@ -166,22 +193,28 @@ pub enum ProvisionError {
 
 ### Step 4: Copy Config to Flash + MD5 Verify
 
-Use ayclic's `config_atomic_to_startup()` — a new public method on `CiscoIosConn`:
+Implemented locally in aycfgpush (not in ayclic), using ayclic's public helpers (`md5_hex_as_flash_content()`, `parse_verify_md5()`, `start_config_http()`, `run_cmd_chat()`):
 
-1. HTTP-serve the config, copy to flash, verify MD5, then `copy flash:... startup-config`.
-2. Per-attempt timeout: 120 seconds. Retry up to 3 times with 2-second delay.
-3. **Abort** on MD5 mismatch.
+1. Compute MD5 of the desired config content using `ayclic::md5_hex_as_flash_content()`.
+2. Generate temp filename: `flash:_aycfgpush_{md5}.cfg`.
+3. Determine local IP reachable from the device (UDP connect trick).
+4. Start a one-shot HTTP server using `ayclic::start_config_http()`.
+5. On the device, execute: `copy http://<local_ip>:<port>/<filename> flash:_aycfgpush_{md5}.cfg`
+   - Use `run_cmd_chat()` for interactive prompt handling.
+   - Per-attempt timeout: 120 seconds.
+   - Retry up to 3 times with 2-second delay on failure.
+6. Verify: `verify /md5 flash:_aycfgpush_{md5}.cfg` — parse with `ayclic::parse_verify_md5()`, compare to expected. **Abort** if mismatch.
+7. Apply: `copy flash:_aycfgpush_{md5}.cfg startup-config` (using `run_cmd_chat()`).
 
-> **Note — ayclic refactoring required:** The existing `config_atomic()` (which targets running-config) must be refactored:
-> - Extract the shared logic (HTTP-serve + copy to flash + MD5 verify + copy to target) into a private `config_atomic_inner(config, safety, target)` method, where `target` is `"running-config"` or `"startup-config"`.
-> - Keep the existing `config_atomic(config, safety)` as a public wrapper that calls `config_atomic_inner(..., "running-config")` — no API change for existing callers.
-> - Add a new public `config_atomic_to_startup(config)` wrapper that calls `config_atomic_inner(..., "startup-config")` with `ChangeSafety::None` (safety reload is not applicable when targeting startup-config).
+> **Note:** This deliberately does NOT reuse ayclic's `config_atomic()`, which targets running-config and has its own cleanup/safety logic. The differences (startup-config target, deferred cleanup post-reboot, no ChangeSafety) make a local implementation cleaner than parametrizing the ayclic code.
 
 ### Step 5: Reload the Device
 
 Within the same session:
 
-1. Execute `reload in 3` (schedules reload in 3 minutes). Use `run_cmd_chat()` to handle confirmation prompts.
+1. Execute `reload in 3` (schedules reload in 3 minutes). Use `run_cmd_chat()` to handle prompts:
+   - `System configuration has been modified. Save? [yes/no]:` → answer **"no"** (we want to boot from the new startup-config, not save the current running-config).
+   - `Proceed with reload? [confirm]` → answer with enter/confirm.
 2. Execute `copy startup-config running-config` — this refreshes internal IOS data structures. The session **may or may not hang** depending on the config change; do not assume either behavior.
 3. Wait up to 3 minutes in the session (regardless of whether it hangs or remains responsive), then drop the connection and proceed to step 6.
 
@@ -190,20 +223,25 @@ Within the same session:
 ### Step 6: Wait for Reboot
 
 1. Wait 120 seconds (initial boot time).
-2. Poll: attempt TCP connection to the device's SSH port (22) with 5-second timeout.
-3. Poll interval: 30 seconds between attempts.
-4. Overall timeout: 1200 seconds (20 minutes). **Abort** if exceeded.
-5. After TCP probe succeeds, wait an additional 10 seconds for SSH to finish initializing.
+2. Poll loop (30-second interval, 1200-second overall timeout, **abort** if exceeded):
+   a. Re-resolve the device's IP from `AddressMapCache::lookup()` (the cache refreshes automatically every 1-2 minutes — the device may come back with a different IP after reboot).
+   b. Use the latest resolved IP (IPv6 preferred, IPv4 fallback).
+   c. Ping the device using `ayping`. Continue polling until ping replies.
+3. Once ping succeeds, wait an additional 10 seconds for SSH/Telnet to finish initializing.
+4. Proceed to Step 7 (reconnection will use the SSH-then-Telnet fallback order from Step 1, against the latest resolved IP).
+
+> **Note:** If two devices reboot and swap IP addresses, this is handled gracefully: the serial verification in Step 7 will reject the wrong device, the address map cache will eventually refresh with the correct mapping, and reconnection will succeed at the right IP. This is not an error condition — the poll loop should continue retrying until the correct device is reachable or the overall timeout is exceeded.
 
 ### Step 7: Post-Reboot Verification
 
-1. Reconnect to the device using the same transport/credential strategy as step 1.
-2. Run `show running-config`.
+1. Reconnect to the device (using latest resolved IP from Step 6) with the same transport/credential strategy as Step 1.
+2. Verify the serial using `CiscoIosConn::verify_serial()`. If mismatch (e.g., IP address swap), **go back to Step 6 polling** (do not abort — wait for the address map to refresh and retry). Only abort on overall timeout.
+3. Run `show running-config`.
 3. Normalize both the fetched desired config and the running config using `aycfggen::normalize_for_comparison()`, plus filtering timestamp lines.
 4. Clean up temp file: `delete /force flash:_aycfgpush_{md5}.cfg`.
 5. Compare:
    - If they match: return `ProvisionResult::Success`.
-   - If they differ: compute a line-by-line diff, return `ProvisionResult::Mismatch { diff }`.
+   - If they differ: compute a unified diff (using `similar::TextDiff::from_lines()`, same as aycfggen) and return `ProvisionResult::Mismatch { diff }`. Wrap the diff computation in a local helper function to allow swapping the underlying diff library later.
 
 ## Binary Behavior
 
