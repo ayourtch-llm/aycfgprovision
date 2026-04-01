@@ -1,15 +1,15 @@
-# aycfgpush — Detailed Specification
+# aycfgprovision — Detailed Specification
 
 ## Overview
 
-aycfgpush is a one-shot configuration push tool for Cisco IOS switches and routers. It replaces the entire startup-config of a device with a desired configuration fetched from a URL, then reloads the device and verifies the result.
+aycfgprovision is a one-shot configuration push tool for Cisco IOS switches and routers. It replaces the entire startup-config of a device with a desired configuration fetched from a URL, then reloads the device and verifies the result.
 
-The core logic lives in a **library crate** (`aycfgpush-lib`), with a thin binary crate that drives one or more provisioning operations concurrently.
+The core logic lives in a **library crate** (`aycfgprovision-lib`), with a thin binary crate that drives one or more provisioning operations concurrently.
 
 ## Crate Structure
 
 ```
-aycfgpush/
+aycfgprovision/
   Cargo.toml
   src/
     lib.rs            (library: core provisioning logic)
@@ -40,7 +40,7 @@ Single crate with both `[lib]` and `[[bin]]` targets. The library is the primary
 ## CLI Arguments (binary crate)
 
 ```
-aycfgpush \
+aycfgprovision \
   --device <SERIAL>=<CONFIG_URL>   # Device serial + config URL pair (can repeat)
   --address-map-url <URL>          # URL(s) to aycallhome Device JSON lists (can repeat)
   --concurrency <N>                # Max simultaneous provisioning operations (default: 1)
@@ -200,7 +200,7 @@ pub enum ProvisionError {
 1. Run `show running-config` on the device.
 2. Normalize both configs using `aycfggen::normalize_for_comparison()`.
    - This strips bare `!` lines, aycfggen markers, trailing whitespace, and trailing blank lines.
-   - Additionally, **in aycfgpush** (not in `normalize_for_comparison()`), filter out `Last configuration change` / `NVRAM config last updated` / `No configuration change since last restart` / `Building configuration...` / `Current configuration :` header lines.
+   - Additionally, **in aycfgprovision** (not in `normalize_for_comparison()`), filter out `Last configuration change` / `NVRAM config last updated` / `No configuration change since last restart` / `Building configuration...` / `Current configuration :` header lines.
 3. If normalized configs match, return `ProvisionResult::AlreadyCurrent` — **done, no reload**. (This applies in both normal and `dry_run` mode.)
 4. If configs differ and `dry_run` is true, compute a unified diff using `aycfggen::unified_diff()` and return `ProvisionResult::InitialMismatch { diff }` — **done, no push**.
 
@@ -208,18 +208,18 @@ pub enum ProvisionError {
 
 ### Step 4: Copy Config to Flash + MD5 Verify
 
-Implemented locally in aycfgpush (not in ayclic), using ayclic's public helpers (`md5_hex_as_flash_content()`, `parse_verify_md5()`, `start_config_http()`, `run_cmd_chat()`):
+Implemented locally in aycfgprovision (not in ayclic), using ayclic's public helpers (`md5_hex_as_flash_content()`, `parse_verify_md5()`, `start_config_http()`, `run_cmd_chat()`):
 
 1. Compute MD5 of the desired config content using `ayclic::md5_hex_as_flash_content()`.
-2. Generate temp filename: `flash:_aycfgpush_{md5}.cfg`.
+2. Generate temp filename: `flash:_aycfgprovision_{md5}.cfg`.
 3. Determine local IP reachable from the device using `ayclic::local_ip_for_target()`.
 4. Start a one-shot HTTP server using `ayclic::start_config_http()`.
-5. On the device, execute: `copy http://<local_ip>:<port>/<filename> flash:_aycfgpush_{md5}.cfg`
+5. On the device, execute: `copy http://<local_ip>:<port>/<filename> flash:_aycfgprovision_{md5}.cfg`
    - Use `run_cmd_chat()` for interactive prompt handling.
    - Per-attempt timeout: `copy_timeout_secs` (default 120s).
    - Retry up to 3 times with 2-second delay on failure (constants, but defined as named constants for easy adjustment).
-6. Verify: `verify /md5 flash:_aycfgpush_{md5}.cfg` — parse with `ayclic::parse_verify_md5()`, compare to expected. **Abort** if mismatch.
-7. Apply: `copy flash:_aycfgpush_{md5}.cfg startup-config` (using `run_cmd_chat()`).
+6. Verify: `verify /md5 flash:_aycfgprovision_{md5}.cfg` — parse with `ayclic::parse_verify_md5()`, compare to expected. **Abort** if mismatch.
+7. Apply: `copy flash:_aycfgprovision_{md5}.cfg startup-config` (using `run_cmd_chat()`).
 
 > **Note:** This deliberately does NOT reuse ayclic's `config_atomic()`, which targets running-config and has its own cleanup/safety logic. The differences (startup-config target, deferred cleanup post-reboot, no ChangeSafety) make a local implementation cleaner than parametrizing the ayclic code.
 
@@ -253,7 +253,7 @@ Within the same session:
 2. Verify the serial using `CiscoIosConn::verify_serial()`. If mismatch (wrong serial at this IP), **wait 60 seconds**, then **go back to Step 6 polling** (skip the 120s initial wait on re-entry). Steps 3-6 below are skipped on mismatch. Do not abort — the address map cache will refresh and the correct IP will eventually resolve. Only abort on overall timeout.
 3. Run `show running-config`.
 4. Normalize both the fetched desired config and the running config using `aycfggen::normalize_for_comparison()`, plus filtering timestamp lines.
-5. Clean up temp file: `delete /force flash:_aycfgpush_{md5}.cfg`.
+5. Clean up temp file: `delete /force flash:_aycfgprovision_{md5}.cfg`.
 6. Compare:
    - If they match: return `ProvisionResult::Success`.
    - If they differ: compute a unified diff using `aycfggen::unified_diff(a, b)` and return `ProvisionResult::Mismatch { diff }`.

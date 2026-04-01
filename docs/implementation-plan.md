@@ -1,4 +1,4 @@
-# aycfgpush — Implementation Plan
+# aycfgprovision — Implementation Plan
 
 This plan breaks the spec into stages that can each be completed by a Sonnet agent following red-green TDD. Each stage is self-contained with clear inputs, outputs, and test expectations.
 
@@ -99,9 +99,9 @@ All existing aycallhome tests still pass + new function works.
 
 ---
 
-## Stage 3: aycfgpush scaffolding
+## Stage 3: aycfgprovision scaffolding
 
-**Crate:** `/home/ayourtch/ayourtch/rust/aycfgpush/`
+**Crate:** `/home/ayourtch/ayourtch/rust/aycfgprovision/`
 **Files to create/modify:** `Cargo.toml`, `src/lib.rs`, `src/main.rs`
 
 ### What to build
@@ -110,7 +110,7 @@ All existing aycallhome tests still pass + new function works.
    - `ayclic` (path), `aycallhome` (path), `ayurl` (path), `aycfggen` (path), `ayping` (path)
    - `tokio`, `tracing`, `tracing-subscriber`, `clap`, `thiserror`, `indexmap`, `chrono`, `rand`, `async-trait`
    - Use relative paths matching the existing crate layout (e.g., `../ayclic/ayclic`, `../aycallhome`, etc.)
-   - **Note:** Check if a workspace root `Cargo.toml` exists at `/home/ayourtch/ayourtch/rust/`. If so, add `aycfgpush` to the `[workspace] members` list.
+   - **Note:** Check if a workspace root `Cargo.toml` exists at `/home/ayourtch/ayourtch/rust/`. If so, add `aycfgprovision` to the `[workspace] members` list.
 
 2. In `src/lib.rs`, define and export:
    - `ProvisionParams` struct with a `ProvisionParams::new()` constructor that takes required args (serial, config_url, address_map, username, password) and fills timeouts with defaults. Do NOT use `impl Default` — `Arc<AddressMapCache>` and credentials have no meaningful defaults.
@@ -218,7 +218,7 @@ All tests pass.
 
 ### What to build
 
-A public function for aycfgpush-specific normalization:
+A public function for aycfgprovision-specific normalization:
 ```rust
 pub fn normalize_config(text: &str) -> String
 ```
@@ -355,7 +355,7 @@ const COPY_RETRY_DELAY_SECS: u64 = 2;
 
 Steps:
 1. `ayclic::md5_hex_as_flash_content(config)` → md5 hash string.
-2. Flash filename: `_aycfgpush_{md5}.cfg` (the full flash path is `flash:_aycfgpush_{md5}.cfg`).
+2. Flash filename: `_aycfgprovision_{md5}.cfg` (the full flash path is `flash:_aycfgprovision_{md5}.cfg`).
 3. `ayclic::local_ip_for_target(conn.target())` → local IP string. `conn.target()` returns `&str` with the target address.
 4. Start HTTP server:
    ```rust
@@ -379,7 +379,7 @@ Steps:
 ### Tests
 
 - `ayclic::md5_hex_as_flash_content("known content")` produces expected hash.
-- Flash filename format `_aycfgpush_{hash}.cfg` is correct for known input.
+- Flash filename format `_aycfgprovision_{hash}.cfg` is correct for known input.
 - Named constants `COPY_MAX_RETRIES == 3` and `COPY_RETRY_DELAY_SECS == 2`.
 - (With mocked connection) successful sequence returns flash filename.
 - (With mocked connection) MD5 mismatch returns `Md5Mismatch` error with expected/actual hashes.

@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "aycfgpush", about = "Push configuration to Cisco IOS devices")]
+#[command(name = "aycfgprovision", about = "Push configuration to Cisco IOS devices")]
 struct Cli {
     /// Device serial + config URL pair (SERIAL=CONFIG_URL), can repeat
     #[arg(long = "device", required = true)]
@@ -63,7 +63,8 @@ async fn main() {
     });
 
     // Create address map cache
-    let cache = match aycfgpush::AddressMapCache::new(
+    eprintln!("Map URLs: {:?}", &cli.address_map_urls);
+    let cache = match aycfgprovision::AddressMapCache::new(
         cli.address_map_urls.clone(),
         std::time::Duration::from_secs(60),
     )
@@ -75,6 +76,8 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    eprintln!("Address map: {:?}", &cache);
 
     // Spawn provisioning tasks with concurrency limit
     let semaphore = Arc::new(tokio::sync::Semaphore::new(cli.concurrency));
@@ -89,7 +92,7 @@ async fn main() {
 
         let handle = tokio::spawn(async move {
             let _permit = sem.acquire().await.unwrap();
-            let mut params = aycfgpush::ProvisionParams::new(
+            let mut params = aycfgprovision::ProvisionParams::new(
                 serial.clone(),
                 config_url,
                 cache,
@@ -98,7 +101,7 @@ async fn main() {
             );
             params.dry_run = dry_run;
 
-            (serial, aycfgpush::provision_device(params).await)
+            (serial, aycfgprovision::provision_device(params).await)
         });
         handles.push(handle);
     }
@@ -108,18 +111,18 @@ async fn main() {
     for handle in handles {
         match handle.await {
             Ok((serial, result)) => match result {
-                Ok(aycfgpush::ProvisionResult::AlreadyCurrent) => {
+                Ok(aycfgprovision::ProvisionResult::AlreadyCurrent) => {
                     tracing::info!(serial = %serial, "config already current");
                 }
-                Ok(aycfgpush::ProvisionResult::InitialMismatch { diff }) => {
+                Ok(aycfgprovision::ProvisionResult::InitialMismatch { diff }) => {
                     tracing::info!(serial = %serial, "dry run: config differs");
                     println!("{}", diff);
                     all_ok = false;
                 }
-                Ok(aycfgpush::ProvisionResult::Success) => {
+                Ok(aycfgprovision::ProvisionResult::Success) => {
                     tracing::info!(serial = %serial, "provisioning successful");
                 }
-                Ok(aycfgpush::ProvisionResult::Mismatch { diff }) => {
+                Ok(aycfgprovision::ProvisionResult::Mismatch { diff }) => {
                     tracing::warn!(serial = %serial, "config mismatch after provisioning");
                     println!("{}", diff);
                     all_ok = false;

@@ -1,14 +1,14 @@
 [package]
-name = "aycfgpush"
+name = "aycfgprovision"
 version = "0.1.0"
 edition = "2024"
 
 [lib]
-name = "aycfgpush"
+name = "aycfgprovision"
 path = "src/lib.rs"
 
 [[bin]]
-name = "aycfgpush"
+name = "aycfgprovision"
 path = "src/main.rs"
 
 [dependencies]
