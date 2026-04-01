@@ -276,6 +276,7 @@ const FILTER_PREFIXES: &[&str] = &[
     "no configuration change since last restart",
     "building configuration...",
     "current configuration :",
+    "show running-config",
 ];
 
 pub fn normalize_config(text: &str) -> String {
@@ -284,9 +285,22 @@ pub fn normalize_config(text: &str) -> String {
         .lines()
         .filter(|line: &&str| {
             let lower = line.trim().to_lowercase();
-            !FILTER_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+            // Filter known header/echo lines
+            if FILTER_PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+                return false;
+            }
+            // Filter IOS prompt lines (e.g., "Router#", "HOSTNAME#")
+            if line.trim().ends_with('#') && !line.trim().contains(' ') {
+                return false;
+            }
+            true
         })
         .collect();
+    // Remove trailing empty lines
+    let mut filtered = filtered;
+    while filtered.last().is_some_and(|l| l.trim().is_empty()) {
+        filtered.pop();
+    }
     if filtered.is_empty() {
         String::new()
     } else {
