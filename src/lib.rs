@@ -380,6 +380,12 @@ pub async fn provision_device(
                     actual: actual.clone(),
                 }
             }
+            ayclic::CiscoIosError::SerialParseError(_) => {
+                ProvisionError::SerialMismatch {
+                    expected: params.serial.clone(),
+                    actual: "<unparseable>".to_string(),
+                }
+            }
             _ => ProvisionError::ConnectionFailed {
                 serial: params.serial.clone(),
                 source: e,
