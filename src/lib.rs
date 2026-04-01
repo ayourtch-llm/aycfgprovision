@@ -437,6 +437,114 @@ pub(crate) async fn copy_config_to_startup(
     Ok(flash_file)
 }
 
+// ─── Stage 8 constants ───────────────────────────────────────────────────────
+
+const RELOAD_WAIT_SECS: u64 = 180; // 3 minutes, matches "reload in 3"
+const POST_PING_GRACE_SECS: u64 = 10;
+const SERIAL_MISMATCH_RETRY_DELAY_SECS: u64 = 60;
+
+// ─── reload_device ───────────────────────────────────────────────────────────
+
+pub(crate) async fn reload_device(
+    conn: &mut ayclic::CiscoIosConn,
+) -> Result<(), ProvisionError> {
+    // Step 1: Issue "reload in 3" — no to save, confirm the reload
+    conn.run_cmd_chat(
+        "reload in 3",
+        Some(&[
+            ("[yes/no]", ayclic::PromptAction::Respond(b"no\n".to_vec())),
+            ("[confirm]", ayclic::PromptAction::Respond(b"\n".to_vec())),
+        ]),
+    )
+    .await
+    .map_err(|e| ProvisionError::ReloadFailed { source: e })?;
+
+    // Step 2: Copy startup-config to running-config — ignore result (may hang/fail)
+    let _ = conn
+        .run_cmd_chat("copy startup-config running-config", None)
+        .await;
+
+    // Step 3: Wait for the 3-minute reload timer
+    tracing::info!("waiting {} seconds for reload timer", RELOAD_WAIT_SECS);
+    tokio::time::sleep(Duration::from_secs(RELOAD_WAIT_SECS)).await;
+
+    // Step 4: Disconnect (ignore errors)
+    let _ = conn.disconnect().await;
+
+    Ok(())
+}
+
+// ─── wait_for_reboot ─────────────────────────────────────────────────────────
+
+pub(crate) async fn wait_for_reboot(
+    serial: &str,
+    address_map: &AddressMapCache,
+    poll_interval_secs: u64,
+    deadline: tokio::time::Instant,
+    skip_initial_wait: bool,
+    initial_wait_secs: u64,
+) -> Result<(Option<String>, Option<String>), ProvisionError> {
+    // Step 1: Optional initial sleep
+    if !skip_initial_wait {
+        if tokio::time::Instant::now() > deadline {
+            let timeout_secs = 0u64; // already expired
+            return Err(ProvisionError::RebootTimeout {
+                serial: serial.to_string(),
+                timeout_secs,
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(initial_wait_secs)).await;
+    }
+
+    // Step 2: Poll loop
+    loop {
+        if tokio::time::Instant::now() > deadline {
+            return Err(ProvisionError::RebootTimeout {
+                serial: serial.to_string(),
+                timeout_secs: initial_wait_secs,
+            });
+        }
+
+        // Re-resolve device IP from address map
+        if let Some(device) = address_map.lookup(serial).await {
+            let ipv6 = device.last_ipv6.as_deref();
+            let ipv4 = device.last_ipv4.as_deref();
+
+            // Try ping — IPv6 first, then IPv4
+            let ping_ok = if let Some(v6) = ipv6 {
+                if let Ok(addr) = v6.parse::<std::net::Ipv6Addr>() {
+                    ayping::ping6(addr, Duration::from_secs(5)).await.is_ok()
+                } else {
+                    false
+                }
+            } else {
+                false
+            } || if let Some(v4) = ipv4 {
+                if let Ok(addr) = v4.parse::<std::net::Ipv4Addr>() {
+                    ayping::ping4(addr, Duration::from_secs(5)).await.is_ok()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if ping_ok {
+                tracing::info!(serial, "device responding to ping");
+                tokio::time::sleep(Duration::from_secs(POST_PING_GRACE_SECS)).await;
+                return Ok((device.last_ipv6.clone(), device.last_ipv4.clone()));
+            }
+        }
+
+        tracing::debug!(
+            serial,
+            "device not responding, polling again in {}s",
+            poll_interval_secs
+        );
+        tokio::time::sleep(Duration::from_secs(poll_interval_secs)).await;
+    }
+}
+
 // ─── provision_device ────────────────────────────────────────────────────────
 
 pub async fn provision_device(
@@ -1099,5 +1207,32 @@ mod tests {
         );
         let result = provision_device(params).await;
         assert!(matches!(result, Err(ProvisionError::NoAddress { .. })));
+    }
+
+    // ── Stage 8: reload + reboot wait tests ──────────────────────────────────
+
+    #[test]
+    fn test_reload_constants() {
+        assert_eq!(RELOAD_WAIT_SECS, 180);
+        assert_eq!(POST_PING_GRACE_SECS, 10);
+        assert_eq!(SERIAL_MISMATCH_RETRY_DELAY_SECS, 60);
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_reboot_timeout_immediate() {
+        // Deadline already passed → should return RebootTimeout immediately
+        let cache = Arc::new(AddressMapCache::from_devices(IndexMap::new()));
+        let deadline = tokio::time::Instant::now() - Duration::from_secs(1);
+        let result = wait_for_reboot("TEST123", &cache, 30, deadline, true, 120).await;
+        assert!(matches!(result, Err(ProvisionError::RebootTimeout { .. })));
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_reboot_skip_initial_wait() {
+        // With skip_initial_wait=true and near-immediate timeout, should not hang
+        let cache = Arc::new(AddressMapCache::from_devices(IndexMap::new()));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let result = wait_for_reboot("TEST123", &cache, 1, deadline, true, 120).await;
+        assert!(matches!(result, Err(ProvisionError::RebootTimeout { .. })));
     }
 }
