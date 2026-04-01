@@ -48,6 +48,15 @@ async fn load_all_urls(urls: &[String]) -> IndexMap<String, aycallhome::Device> 
 }
 
 impl AddressMapCache {
+    /// Create a cache from pre-loaded devices (for testing, no background refresh).
+    pub fn from_devices(devices: IndexMap<String, aycallhome::Device>) -> Self {
+        Self {
+            data: Arc::new(RwLock::new(devices)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            task_handle: None,
+        }
+    }
+
     pub async fn new(
         urls: Vec<String>,
         base_interval: Duration,
@@ -330,12 +339,83 @@ pub(crate) async fn connect_to_device(
     })
 }
 
-// ─── provision_device (stub) ─────────────────────────────────────────────────
+// ─── provision_device ────────────────────────────────────────────────────────
 
 pub async fn provision_device(
     params: ProvisionParams,
 ) -> Result<ProvisionResult, ProvisionError> {
-    todo!("Not yet implemented")
+    // Step 0: Resolve device IP
+    let device = params.address_map.lookup(&params.serial).await
+        .ok_or_else(|| ProvisionError::DeviceNotFound {
+            serial: params.serial.clone(),
+        })?;
+
+    let ipv6 = device.last_ipv6.as_deref();
+    let ipv4 = device.last_ipv4.as_deref();
+
+    if ipv6.is_none() && ipv4.is_none() {
+        return Err(ProvisionError::NoAddress {
+            serial: params.serial.clone(),
+        });
+    }
+
+    tracing::info!(serial = %params.serial, ?ipv6, ?ipv4, "resolved device IP");
+
+    // Step 1: Connect and verify serial
+    let mut conn = connect_to_device(
+        &params.serial,
+        ipv6,
+        ipv4,
+        &params.username,
+        &params.password,
+        Duration::from_secs(params.connect_timeout_secs),
+        Duration::from_secs(params.read_timeout_secs),
+    ).await?;
+
+    conn.verify_serial(&params.serial).await.map_err(|e| {
+        match &e {
+            ayclic::CiscoIosError::SerialMismatch { expected, actual, .. } => {
+                ProvisionError::SerialMismatch {
+                    expected: expected.clone(),
+                    actual: actual.clone(),
+                }
+            }
+            _ => ProvisionError::ConnectionFailed {
+                serial: params.serial.clone(),
+                source: e,
+            }
+        }
+    })?;
+
+    tracing::info!(serial = %params.serial, "serial verified");
+
+    // Step 2: Fetch and validate config
+    let desired_config = fetch_and_validate_config(&params.config_url).await?;
+
+    // Step 3: Idempotency check
+    let running_config = conn.run_cmd("show running-config").await.map_err(|e| {
+        ProvisionError::ConnectionFailed {
+            serial: params.serial.clone(),
+            source: e,
+        }
+    })?;
+
+    let normalized_desired = normalize_config(&desired_config);
+    let normalized_running = normalize_config(&running_config);
+
+    if normalized_desired == normalized_running {
+        tracing::info!(serial = %params.serial, "config already current");
+        return Ok(ProvisionResult::AlreadyCurrent);
+    }
+
+    if params.dry_run {
+        let diff = aycfggen::unified_diff(&normalized_running, &normalized_desired);
+        tracing::info!(serial = %params.serial, "dry run: config differs");
+        return Ok(ProvisionResult::InitialMismatch { diff });
+    }
+
+    // Steps 4-7: not yet implemented
+    todo!("Steps 4-7 not yet implemented")
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -829,5 +909,42 @@ mod tests {
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0], "[2001:db8::1]:22");
         assert_eq!(attempts[1], "[2001:db8::1]:23");
+    }
+
+    // ── Stage 6c: provision_device Step 0 tests ──────────────────────────────
+
+    /// Test Step 0: device not in cache → DeviceNotFound.
+    #[tokio::test]
+    async fn test_provision_device_not_found() {
+        let cache = Arc::new(AddressMapCache::from_devices(IndexMap::new()));
+        let params = ProvisionParams::new(
+            "UNKNOWN123".to_string(),
+            "file:///nonexistent".to_string(),
+            cache,
+            "admin".to_string(),
+            "pass".to_string(),
+        );
+        let result = provision_device(params).await;
+        assert!(matches!(result, Err(ProvisionError::DeviceNotFound { .. })));
+    }
+
+    /// Test Step 0: device has no IPv4 or IPv6 address → NoAddress.
+    #[tokio::test]
+    async fn test_provision_device_no_address() {
+        let mut devices = IndexMap::new();
+        devices.insert(
+            "DEV001".to_string(),
+            make_device("DEV001", None, None, None, None),
+        );
+        let cache = Arc::new(AddressMapCache::from_devices(devices));
+        let params = ProvisionParams::new(
+            "DEV001".to_string(),
+            "file:///nonexistent".to_string(),
+            cache,
+            "admin".to_string(),
+            "pass".to_string(),
+        );
+        let result = provision_device(params).await;
+        assert!(matches!(result, Err(ProvisionError::NoAddress { .. })));
     }
 }
