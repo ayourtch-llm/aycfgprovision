@@ -89,15 +89,13 @@ async fn main() {
 
         let handle = tokio::spawn(async move {
             let _permit = sem.acquire().await.unwrap();
-            let params = aycfgpush::ProvisionParams::new(
+            let mut params = aycfgpush::ProvisionParams::new(
                 serial.clone(),
                 config_url,
                 cache,
                 username,
                 password,
             );
-            // Set dry_run from CLI
-            let mut params = params;
             params.dry_run = dry_run;
 
             (serial, aycfgpush::provision_device(params).await)

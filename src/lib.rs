@@ -69,6 +69,10 @@ impl AddressMapCache {
         // Initial load
         let initial = load_all_urls(&urls).await;
 
+        if initial.is_empty() {
+            tracing::warn!("address map cache initialized with zero devices — check --address-map-url values");
+        }
+
         let data = Arc::new(RwLock::new(initial));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -292,6 +296,8 @@ pub fn normalize_config(text: &str) -> String {
 
 // ─── Connection logic with multi-transport fallback ──────────────────────────
 
+const TCP_CONNECT_TIMEOUT_SECS: u64 = 5;
+
 pub(crate) async fn connect_to_device(
     serial: &str,
     ipv6: Option<&str>,
@@ -317,23 +323,30 @@ pub(crate) async fn connect_to_device(
 
     for (target, conn_type) in &attempts {
         tracing::debug!(target = %target, ?conn_type, "attempting connection");
-        match ayclic::CiscoIosConn::with_timeouts(
-            target,
-            conn_type.clone(),
-            username,
-            password,
-            connect_timeout,
-            read_timeout,
+        match tokio::time::timeout(
+            Duration::from_secs(TCP_CONNECT_TIMEOUT_SECS),
+            ayclic::CiscoIosConn::with_timeouts(
+                target,
+                conn_type.clone(),
+                username,
+                password,
+                connect_timeout,
+                read_timeout,
+            ),
         )
         .await
         {
-            Ok(conn) => {
+            Ok(Ok(conn)) => {
                 tracing::info!(target = %target, ?conn_type, "connected successfully");
                 return Ok(conn);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::debug!(target = %target, ?conn_type, error = %e, "connection failed");
                 last_error = Some(e);
+            }
+            Err(_) => {
+                tracing::debug!(target = %target, ?conn_type, "connection timed out after {}s", TCP_CONNECT_TIMEOUT_SECS);
+                last_error = Some(ayclic::CiscoIosError::Timeout { accumulated: vec![] });
             }
         }
     }
@@ -483,14 +496,14 @@ pub(crate) async fn wait_for_reboot(
     deadline: tokio::time::Instant,
     skip_initial_wait: bool,
     initial_wait_secs: u64,
+    reboot_timeout_secs: u64,
 ) -> Result<(Option<String>, Option<String>), ProvisionError> {
     // Step 1: Optional initial sleep
     if !skip_initial_wait {
         if tokio::time::Instant::now() > deadline {
-            let timeout_secs = 0u64; // already expired
             return Err(ProvisionError::RebootTimeout {
                 serial: serial.to_string(),
-                timeout_secs,
+                timeout_secs: reboot_timeout_secs,
             });
         }
         tokio::time::sleep(Duration::from_secs(initial_wait_secs)).await;
@@ -501,7 +514,7 @@ pub(crate) async fn wait_for_reboot(
         if tokio::time::Instant::now() > deadline {
             return Err(ProvisionError::RebootTimeout {
                 serial: serial.to_string(),
-                timeout_secs: initial_wait_secs,
+                timeout_secs: reboot_timeout_secs,
             });
         }
 
@@ -649,6 +662,7 @@ pub async fn provision_device(
             deadline,
             skip_initial_wait,
             params.reboot_initial_wait_secs,
+            params.reboot_timeout_secs,
         ).await?;
 
         // Step 7: Reconnect
@@ -1327,7 +1341,7 @@ mod tests {
         // Deadline already passed → should return RebootTimeout immediately
         let cache = Arc::new(AddressMapCache::from_devices(IndexMap::new()));
         let deadline = tokio::time::Instant::now() - Duration::from_secs(1);
-        let result = wait_for_reboot("TEST123", &cache, 30, deadline, true, 120).await;
+        let result = wait_for_reboot("TEST123", &cache, 30, deadline, true, 120, 1200).await;
         assert!(matches!(result, Err(ProvisionError::RebootTimeout { .. })));
     }
 
@@ -1336,7 +1350,7 @@ mod tests {
         // With skip_initial_wait=true and near-immediate timeout, should not hang
         let cache = Arc::new(AddressMapCache::from_devices(IndexMap::new()));
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-        let result = wait_for_reboot("TEST123", &cache, 1, deadline, true, 120).await;
+        let result = wait_for_reboot("TEST123", &cache, 1, deadline, true, 120, 1200).await;
         assert!(matches!(result, Err(ProvisionError::RebootTimeout { .. })));
     }
 
