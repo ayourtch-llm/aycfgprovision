@@ -298,8 +298,11 @@ pub fn normalize_config(text: &str) -> String {
             true
         })
         .collect();
-    // Remove trailing empty lines
+    // Remove leading and trailing empty lines
     let mut filtered = filtered;
+    while filtered.first().is_some_and(|l| l.trim().is_empty()) {
+        filtered.remove(0);
+    }
     while filtered.last().is_some_and(|l| l.trim().is_empty()) {
         filtered.pop();
     }
@@ -1185,6 +1188,14 @@ mod tests {
         let input = "!\nhostname Router1\n!\ninterface Gi0/1\n!\nend\n";
         let result = normalize_config(input);
         assert!(!result.lines().any(|l| l.trim() == "!"));
+        assert!(result.contains("hostname Router1"));
+    }
+
+    #[test]
+    fn test_normalize_strips_leading_blank_lines() {
+        let input = "\n\nCurrent configuration : 1234 bytes\n\nhostname Router1\nend\n";
+        let result = normalize_config(input);
+        assert!(result.starts_with("hostname"), "should not start with blank line: {:?}", result);
         assert!(result.contains("hostname Router1"));
     }
 
