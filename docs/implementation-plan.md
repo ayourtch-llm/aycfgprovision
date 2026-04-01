@@ -256,7 +256,6 @@ All tests pass.
 A function for multi-transport connection with fallback:
 ```rust
 async fn connect_to_device(
-    ip: &str,
     ipv6: Option<&str>,
     ipv4: Option<&str>,
     username: &str,
@@ -367,9 +366,14 @@ Steps:
    ) -> Result<(String, u16, JoinHandle<()>), CiscoIosError>
    ```
    Returns `(ip, port, server_handle)`.
-5. `conn.run_cmd_chat(format!("copy http://{}:{}/{} flash:{}", ip, port, flash_file, flash_file), ...)` with `tokio::time::timeout(copy_timeout)`, retry up to `COPY_MAX_RETRIES` with `COPY_RETRY_DELAY_SECS` delay.
+5. `conn.run_cmd_chat(format!("copy http://{}:{}/{} flash:{}", ip, port, flash_file, flash_file), extra_prompts)` with `tokio::time::timeout(copy_timeout)`, retry up to `COPY_MAX_RETRIES` with `COPY_RETRY_DELAY_SECS` delay.
+   IOS copy prompts to handle via `extra_prompts`:
+   - `Destination filename [...]?` → `"\n"` (accept default)
+   - `%Error` in output → treat as failure, retry.
+   Note: `run_cmd_chat` already handles standard `]?` and `[confirm]` prompts by default.
 6. `conn.run_cmd(format!("verify /md5 flash:{}", flash_file))` → `ayclic::parse_verify_md5(&output)` → compare with expected. Return `Md5Mismatch` on failure.
-7. `conn.run_cmd_chat(format!("copy flash:{} startup-config", flash_file), ...)` → return `CopyToStartupFailed` on failure.
+7. `conn.run_cmd_chat(format!("copy flash:{} startup-config", flash_file), extra_prompts)` → return `CopyToStartupFailed` on failure.
+   IOS prompts: `Destination filename [startup-config]?` → `"\n"` (accept default).
 8. Return `Ok(flash_file)`.
 
 ### Tests
