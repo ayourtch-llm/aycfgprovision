@@ -31,7 +31,7 @@ Single crate with both `[lib]` and `[[bin]]` targets. The library is the primary
 | `tracing` / `tracing-subscriber` | Structured logging with env-filter |
 | `clap` | CLI argument parsing with env var support |
 | ~~`md-5` / `digest`~~ | Not needed — use `ayclic::md5_hex_as_flash_content()` |
-| `similar` | Unified diff generation (same as aycfggen) |
+| ~~`similar`~~ | Not needed directly — use `aycfggen::unified_diff()` (see below) |
 | `thiserror` | Error types |
 | `indexmap` | Order-preserving maps — **all HashMaps in this project must be `IndexMap`** to ensure deterministic behavior |
 
@@ -70,7 +70,9 @@ pub struct AddressMapCache { /* ... */ }
 
 impl AddressMapCache {
     /// Create and start background refresh task.
-    pub async fn new(urls: Vec<String>, refresh_interval: Duration) -> Result<Self, ProvisionError>;
+    /// `base_interval` is the minimum refresh interval; actual interval is jittered
+    /// uniformly between `base_interval` and `2 * base_interval` to avoid thundering herd.
+    pub async fn new(urls: Vec<String>, base_interval: Duration) -> Result<Self, ProvisionError>;
     /// Look up a device by serial. Returns the entry with the latest timestamp.
     pub async fn lookup(&self, serial: &str) -> Option<aycallhome::Device>;
     /// Stop the background refresh task.
@@ -116,6 +118,8 @@ pub struct ProvisionParams {
 pub enum ProvisionResult {
     /// Config already matches — no action taken.
     AlreadyCurrent,
+    /// Dry-run mode: config does not match. Diff is provided but no changes were made.
+    InitialMismatch { diff: String },
     /// Config was pushed and verified successfully after reload.
     Success,
     /// Config was pushed but post-reload verification shows a diff.
@@ -128,6 +132,8 @@ pub enum ProvisionResult {
 ```rust
 #[derive(Debug, thiserror::Error)]
 pub enum ProvisionError {
+    #[error("Failed to initialize address map cache: {detail}")]
+    AddressMapInitFailed { detail: String },
     #[error("Device not found in any address map: {serial}")]
     DeviceNotFound { serial: String },
     #[error("No IP address (v4 or v6) available for device: {serial}")]
@@ -146,6 +152,8 @@ pub enum ProvisionError {
     Md5Mismatch { expected: String, actual: String },
     #[error("Copy to startup-config failed: {source}")]
     CopyToStartupFailed { source: ayclic::CiscoIosError },
+    #[error("Reload command failed: {source}")]
+    ReloadFailed { source: ayclic::CiscoIosError },
     #[error("Device {serial} did not come back within {timeout_secs}s")]
     RebootTimeout { serial: String, timeout_secs: u64 },
     #[error("Could not reconnect to {serial} after reboot: {source}")]
@@ -162,11 +170,13 @@ pub enum ProvisionError {
 
 ### Step 1: Connect and Verify Serial
 
-1. Attempt connection using `CiscoIosConn` via ayclic. Try transport protocols in order:
+1. Attempt connection using `CiscoIosConn` via ayclic. Try transport protocols sequentially, moving to the next on failure:
    - SSH to IPv6 (if available)
    - Telnet to IPv6 (if available)
    - SSH to IPv4 (if available)
    - Telnet to IPv4 (if available)
+   
+   Each attempt uses a **5-second TCP connect timeout** (to quickly skip unreachable transport/IP combos). The full `connect_timeout_secs` (default 30s) applies to the overall connection establishment (including SSH handshake, login, etc.) for each attempt.
 2. Verify the device serial using `CiscoIosConn::verify_serial(expected_serial)`.
    - **Note:** This method does not exist in ayclic yet. Two new public APIs must be added to ayclic:
      - `parse_serial_from_show_version(output: &str) -> Option<String>` — standalone parser matching `Processor board ID (\S+)`.
@@ -186,7 +196,7 @@ pub enum ProvisionError {
 1. Run `show running-config` on the device.
 2. Normalize both configs using `aycfggen::normalize_for_comparison()`.
    - This strips bare `!` lines, aycfggen markers, trailing whitespace, and trailing blank lines.
-   - Additionally filter out `Last configuration change` / `NVRAM config last updated` / `Building configuration...` / `Current configuration :` header lines.
+   - Additionally, **in aycfgpush** (not in `normalize_for_comparison()`), filter out `Last configuration change` / `NVRAM config last updated` / `Building configuration...` / `Current configuration :` header lines.
 3. If normalized configs match, return `ProvisionResult::AlreadyCurrent` — **done, no reload**.
 
 > **Note:** The desired config is expected to be in IOS-normalized form (as IOS would render it in `show running-config`). Comparison diffs may reveal normalization gaps to address iteratively.
@@ -197,12 +207,12 @@ Implemented locally in aycfgpush (not in ayclic), using ayclic's public helpers 
 
 1. Compute MD5 of the desired config content using `ayclic::md5_hex_as_flash_content()`.
 2. Generate temp filename: `flash:_aycfgpush_{md5}.cfg`.
-3. Determine local IP reachable from the device (UDP connect trick).
+3. Determine local IP reachable from the device using `ayclic::local_ip_for_target()`.
 4. Start a one-shot HTTP server using `ayclic::start_config_http()`.
 5. On the device, execute: `copy http://<local_ip>:<port>/<filename> flash:_aycfgpush_{md5}.cfg`
    - Use `run_cmd_chat()` for interactive prompt handling.
-   - Per-attempt timeout: 120 seconds.
-   - Retry up to 3 times with 2-second delay on failure.
+   - Per-attempt timeout: `copy_timeout_secs` (default 120s).
+   - Retry up to 3 times with 2-second delay on failure (constants, but defined as named constants for easy adjustment).
 6. Verify: `verify /md5 flash:_aycfgpush_{md5}.cfg` — parse with `ayclic::parse_verify_md5()`, compare to expected. **Abort** if mismatch.
 7. Apply: `copy flash:_aycfgpush_{md5}.cfg startup-config` (using `run_cmd_chat()`).
 
@@ -215,8 +225,8 @@ Within the same session:
 1. Execute `reload in 3` (schedules reload in 3 minutes). Use `run_cmd_chat()` to handle prompts:
    - `System configuration has been modified. Save? [yes/no]:` → answer **"no"** (we want to boot from the new startup-config, not save the current running-config).
    - `Proceed with reload? [confirm]` → answer with enter/confirm.
-2. Execute `copy startup-config running-config` — this refreshes internal IOS data structures. The session **may or may not hang** depending on the config change; do not assume either behavior.
-3. Wait up to 3 minutes in the session (regardless of whether it hangs or remains responsive), then drop the connection and proceed to step 6.
+2. Execute `copy startup-config running-config` — this refreshes internal IOS data structures. The session **may or may not hang**, and the command **may or may not return an error**; ignore the output either way.
+3. Keep the session alive for 3 minutes (waiting for the reload timer to fire). Do not disconnect early regardless of command output. After 3 minutes, drop the connection and proceed to Step 6.
 
 > **Note:** This flow is intentionally conservative. The `reload in 3` ensures the device reboots even if `copy start run` does not disrupt the session. The 3-minute wait matches the reload timer. This pattern is battle-tested.
 
@@ -230,18 +240,20 @@ Within the same session:
 3. Once ping succeeds, wait an additional 10 seconds for SSH/Telnet to finish initializing.
 4. Proceed to Step 7 (reconnection will use the SSH-then-Telnet fallback order from Step 1, against the latest resolved IP).
 
-> **Note:** If two devices reboot and swap IP addresses, this is handled gracefully: the serial verification in Step 7 will reject the wrong device, the address map cache will eventually refresh with the correct mapping, and reconnection will succeed at the right IP. This is not an error condition — the poll loop should continue retrying until the correct device is reachable or the overall timeout is exceeded.
+> **Note:** If the wrong serial is found at the expected IP (e.g., after devices rebooted and addresses shifted), this is handled gracefully: Step 7 waits 60 seconds then loops back to Step 6 polling. The address map cache will eventually refresh with the correct mapping, and reconnection will succeed at the right IP. This is not an error — retry continues until the overall timeout is exceeded.
 
 ### Step 7: Post-Reboot Verification
 
 1. Reconnect to the device (using latest resolved IP from Step 6) with the same transport/credential strategy as Step 1.
-2. Verify the serial using `CiscoIosConn::verify_serial()`. If mismatch (e.g., IP address swap), **go back to Step 6 polling** (do not abort — wait for the address map to refresh and retry). Only abort on overall timeout.
+2. Verify the serial using `CiscoIosConn::verify_serial()`. If mismatch (wrong serial at this IP), **wait 60 seconds**, then **go back to Step 6 polling** (skip the 120s initial wait on re-entry). Do not abort — the address map cache will refresh and the correct IP will eventually resolve. Only abort on overall timeout.
 3. Run `show running-config`.
 3. Normalize both the fetched desired config and the running config using `aycfggen::normalize_for_comparison()`, plus filtering timestamp lines.
 4. Clean up temp file: `delete /force flash:_aycfgpush_{md5}.cfg`.
 5. Compare:
    - If they match: return `ProvisionResult::Success`.
-   - If they differ: compute a unified diff (using `similar::TextDiff::from_lines()`, same as aycfggen) and return `ProvisionResult::Mismatch { diff }`. Wrap the diff computation in a local helper function to allow swapping the underlying diff library later.
+   - If they differ: compute a unified diff using `aycfggen::unified_diff(a, b)` and return `ProvisionResult::Mismatch { diff }`.
+
+> **Note — aycfggen addition required:** Add a public `unified_diff(a: &str, b: &str) -> String` helper to aycfggen that wraps `similar::TextDiff::from_lines()`. This centralizes the diff dependency so it can be swapped in one place.
 
 ## Binary Behavior
 
@@ -249,8 +261,9 @@ Within the same session:
 2. For each `--device` pair, spawn a `provision_device()` task. Limit concurrency to `--concurrency`.
 3. Collect results. For each device, print:
    - `AlreadyCurrent` → info log, exit 0
+   - `InitialMismatch` (dry-run) → print diff to stdout, info log noting mismatch, exit 1
    - `Success` → info log, exit 0
-   - `Mismatch` → print diff to stderr, exit 1
+   - `Mismatch` → print diff to stdout, warn log noting mismatch, exit 1
    - `ProvisionError` → print error to stderr, exit 1
 4. Exit code is 0 only if **all** devices succeed or are already current.
 
