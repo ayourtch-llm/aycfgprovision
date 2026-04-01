@@ -96,6 +96,9 @@ impl AddressMapCache {
 
     pub async fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(ref handle) = self.task_handle {
+            handle.abort();
+        }
     }
 }
 
