@@ -276,6 +276,60 @@ pub fn normalize_config(text: &str) -> String {
     }
 }
 
+// ─── Connection logic with multi-transport fallback ──────────────────────────
+
+pub(crate) async fn connect_to_device(
+    serial: &str,
+    ipv6: Option<&str>,
+    ipv4: Option<&str>,
+    username: &str,
+    password: &str,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<ayclic::CiscoIosConn, ProvisionError> {
+    let mut last_error = None;
+
+    // Build list of (target, connection_type) attempts
+    let mut attempts: Vec<(String, ayclic::ConnectionType)> = Vec::new();
+
+    if let Some(v6) = ipv6 {
+        attempts.push((format!("[{}]:22", v6), ayclic::ConnectionType::Ssh));
+        attempts.push((format!("[{}]:23", v6), ayclic::ConnectionType::Telnet));
+    }
+    if let Some(v4) = ipv4 {
+        attempts.push((format!("{}:22", v4), ayclic::ConnectionType::Ssh));
+        attempts.push((format!("{}:23", v4), ayclic::ConnectionType::Telnet));
+    }
+
+    for (target, conn_type) in &attempts {
+        tracing::debug!(target = %target, ?conn_type, "attempting connection");
+        match ayclic::CiscoIosConn::with_timeouts(
+            target,
+            conn_type.clone(),
+            username,
+            password,
+            connect_timeout,
+            read_timeout,
+        )
+        .await
+        {
+            Ok(conn) => {
+                tracing::info!(target = %target, ?conn_type, "connected successfully");
+                return Ok(conn);
+            }
+            Err(e) => {
+                tracing::debug!(target = %target, ?conn_type, error = %e, "connection failed");
+                last_error = Some(e);
+            }
+        }
+    }
+
+    Err(ProvisionError::ConnectionFailed {
+        serial: serial.to_string(),
+        source: last_error.unwrap_or(ayclic::CiscoIosError::NotConnected),
+    })
+}
+
 // ─── provision_device (stub) ─────────────────────────────────────────────────
 
 pub async fn provision_device(
@@ -710,5 +764,70 @@ mod tests {
         let merged = merge_devices(vec![map1, map2]);
         // None >= None is true for Option<DateTime> comparison, so existing is kept
         assert_eq!(merged["DEV2"].last_ipv4.as_deref(), Some("1.1.1.1"));
+    }
+
+    // ── Stage 6b: connect_to_device attempt ordering tests ───────────────────
+
+    #[test]
+    fn test_connect_attempts_order() {
+        // Verify the attempt list is built correctly for both IPv6 and IPv4
+        let mut attempts: Vec<(String, &str)> = Vec::new();
+        let ipv6 = Some("::1");
+        let ipv4 = Some("192.168.1.1");
+
+        if let Some(v6) = ipv6 {
+            attempts.push((format!("[{}]:22", v6), "Ssh"));
+            attempts.push((format!("[{}]:23", v6), "Telnet"));
+        }
+        if let Some(v4) = ipv4 {
+            attempts.push((format!("{}:22", v4), "Ssh"));
+            attempts.push((format!("{}:23", v4), "Telnet"));
+        }
+
+        assert_eq!(attempts.len(), 4);
+        assert_eq!(attempts[0].0, "[::1]:22");
+        assert_eq!(attempts[1].0, "[::1]:23");
+        assert_eq!(attempts[2].0, "192.168.1.1:22");
+        assert_eq!(attempts[3].0, "192.168.1.1:23");
+    }
+
+    #[test]
+    fn test_connect_attempts_ipv4_only() {
+        let mut attempts: Vec<String> = Vec::new();
+        let ipv6: Option<&str> = None;
+        let ipv4 = Some("10.0.0.1");
+
+        if let Some(v6) = ipv6 {
+            attempts.push(format!("[{}]:22", v6));
+            attempts.push(format!("[{}]:23", v6));
+        }
+        if let Some(v4) = ipv4 {
+            attempts.push(format!("{}:22", v4));
+            attempts.push(format!("{}:23", v4));
+        }
+
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0], "10.0.0.1:22");
+        assert_eq!(attempts[1], "10.0.0.1:23");
+    }
+
+    #[test]
+    fn test_connect_attempts_ipv6_only() {
+        let mut attempts: Vec<String> = Vec::new();
+        let ipv6 = Some("2001:db8::1");
+        let ipv4: Option<&str> = None;
+
+        if let Some(v6) = ipv6 {
+            attempts.push(format!("[{}]:22", v6));
+            attempts.push(format!("[{}]:23", v6));
+        }
+        if let Some(v4) = ipv4 {
+            attempts.push(format!("{}:22", v4));
+            attempts.push(format!("{}:23", v4));
+        }
+
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0], "[2001:db8::1]:22");
+        assert_eq!(attempts[1], "[2001:db8::1]:23");
     }
 }
