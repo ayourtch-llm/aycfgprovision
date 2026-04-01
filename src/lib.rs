@@ -1,7 +1,21 @@
 use std::sync::Arc;
 
+#[derive(Debug)]
 pub struct AddressMapCache;
 
+impl AddressMapCache {
+    pub async fn new(_urls: Vec<String>, _base_interval: std::time::Duration) -> Result<Self, ProvisionError> {
+        todo!()
+    }
+    pub async fn lookup(&self, _serial: &str) -> Option<aycallhome::Device> {
+        todo!()
+    }
+    pub async fn stop(&self) {
+        todo!()
+    }
+}
+
+#[derive(Debug)]
 pub struct ProvisionParams {
     pub serial: String,
     pub config_url: String,
@@ -42,6 +56,7 @@ impl ProvisionParams {
     }
 }
 
+#[derive(Debug)]
 pub enum ProvisionResult {
     AlreadyCurrent,
     InitialMismatch { diff: String },
@@ -148,6 +163,13 @@ mod tests {
         let parts: Vec<&str> = arg.splitn(2, '=').collect();
         assert_eq!(parts[0], "FOC123");
         assert_eq!(parts[1], "http://example.com/config.cfg?a=1&b=2");
+    }
+
+    #[test]
+    fn test_parse_device_arg_missing_equals() {
+        let arg = "FOC123_no_url";
+        let parts: Vec<&str> = arg.splitn(2, '=').collect();
+        assert_eq!(parts.len(), 1); // Only one part, no URL
     }
 
     #[test]

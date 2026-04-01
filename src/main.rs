@@ -52,9 +52,14 @@ async fn main() {
         }
     }
 
+    let username = std::env::var("IOS_USERNAME")
+        .expect("IOS_USERNAME environment variable must be set");
+    let password = std::env::var("IOS_PASSWORD")
+        .expect("IOS_PASSWORD environment variable must be set");
+
     // Print parsed devices (stub)
     for (serial, config_url) in &device_map {
-        println!("device: serial={serial} config_url={config_url}");
+        tracing::info!(serial, config_url, "device");
     }
 
     tracing::info!(
