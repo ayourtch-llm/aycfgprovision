@@ -378,11 +378,15 @@ pub(crate) async fn copy_config_to_startup(
     config: &str,
     copy_timeout_secs: u64,
 ) -> Result<String, ProvisionError> {
-    // Step 1: Compute MD5
-    let md5 = ayclic::md5_hex_as_flash_content(config);
+    // Widen terminal to avoid IOS wrapping long commands
+    let _ = conn.run_cmd("terminal width 512").await;
+
+    // Step 1: Compute MD5 on the exact bytes we'll upload
+    let content_bytes = config.as_bytes().to_vec();
+    let md5 = ayclic::md5_hex_bytes(&content_bytes);
 
     // Step 2: Flash filename
-    let flash_file = format!("_aycfgpush_{}.cfg", md5);
+    let flash_file = format!("_aycp_{}.cfg", &md5[..8]);
 
     // Step 3: Local IP
     let local_ip = ayclic::local_ip_for_target(conn.target())
@@ -390,7 +394,7 @@ pub(crate) async fn copy_config_to_startup(
 
     // Step 4: Start HTTP server
     let (ip, port, _server_handle) = ayclic::start_config_http(
-        config.as_bytes().to_vec(),
+        content_bytes,
         &local_ip,
         &flash_file,
     ).await.map_err(|e| ProvisionError::CopyToFlashFailed { source: e })?;
@@ -479,8 +483,10 @@ pub(crate) async fn reload_device(
     conn.run_cmd_chat(
         "reload in 3",
         Some(&[
+            ("#", ayclic::PromptAction::Done),
             ("[yes/no]", ayclic::PromptAction::Respond(b"no\n".to_vec())),
             ("[confirm]", ayclic::PromptAction::Respond(b"\n".to_vec())),
+            ("]?", ayclic::PromptAction::Respond(b"\n".to_vec())),
         ]),
     )
     .await
@@ -537,27 +543,36 @@ pub(crate) async fn wait_for_reboot(
             let ipv6 = device.last_ipv6.as_deref();
             let ipv4 = device.last_ipv4.as_deref();
 
-            // Try ping — IPv6 first, then IPv4
-            let ping_ok = if let Some(v6) = ipv6 {
-                if let Ok(addr) = v6.parse::<std::net::Ipv6Addr>() {
-                    ayping::ping6(addr, Duration::from_secs(5)).await.is_ok()
-                } else {
-                    false
+            // Try TCP probe to SSH port (no root required, unlike ICMP ping)
+            let probe_ok = {
+                let mut ok = false;
+                // Try IPv6 first
+                if let Some(v6) = ipv6 {
+                    let target = format!("[{}]:22", v6);
+                    if let Ok(result) = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::TcpStream::connect(&target),
+                    ).await {
+                        ok = result.is_ok();
+                    }
                 }
-            } else {
-                false
-            } || if let Some(v4) = ipv4 {
-                if let Ok(addr) = v4.parse::<std::net::Ipv4Addr>() {
-                    ayping::ping4(addr, Duration::from_secs(5)).await.is_ok()
-                } else {
-                    false
+                // Fall back to IPv4
+                if !ok {
+                    if let Some(v4) = ipv4 {
+                        let target = format!("{}:22", v4);
+                        if let Ok(result) = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            tokio::net::TcpStream::connect(&target),
+                        ).await {
+                            ok = result.is_ok();
+                        }
+                    }
                 }
-            } else {
-                false
+                ok
             };
 
-            if ping_ok {
-                tracing::info!(serial, "device responding to ping");
+            if probe_ok {
+                tracing::info!(serial, "device responding to TCP probe on port 22");
                 tokio::time::sleep(Duration::from_secs(POST_PING_GRACE_SECS)).await;
                 return Ok((device.last_ipv6.clone(), device.last_ipv4.clone()));
             }
@@ -1267,8 +1282,8 @@ mod tests {
     fn test_flash_filename_format() {
         let config = "hostname Test\ninterface Gi0/1\nend\n";
         let md5 = ayclic::md5_hex_as_flash_content(config);
-        let flash_file = format!("_aycfgpush_{}.cfg", md5);
-        assert!(flash_file.starts_with("_aycfgpush_"));
+        let flash_file = format!("_aycp_{}.cfg", &md5[..8]);
+        assert!(flash_file.starts_with("_aycp_"));
         assert!(flash_file.ends_with(".cfg"));
         assert_eq!(md5.len(), 32); // MD5 hex is 32 chars
     }
