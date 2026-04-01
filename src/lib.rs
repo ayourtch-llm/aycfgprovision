@@ -250,6 +250,32 @@ pub(crate) async fn fetch_and_validate_config(url: &str) -> Result<String, Provi
     Ok(text)
 }
 
+// ─── Config normalization ─────────────────────────────────────────────────────
+
+const FILTER_PREFIXES: &[&str] = &[
+    "last configuration change",
+    "nvram config last updated",
+    "no configuration change since last restart",
+    "building configuration...",
+    "current configuration :",
+];
+
+pub fn normalize_config(text: &str) -> String {
+    let normalized = aycfggen::round_trip::normalize_for_comparison(text);
+    let filtered: Vec<&str> = normalized
+        .lines()
+        .filter(|line: &&str| {
+            let lower = line.trim().to_lowercase();
+            !FILTER_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+        })
+        .collect();
+    if filtered.is_empty() {
+        String::new()
+    } else {
+        filtered.join("\n") + "\n"
+    }
+}
+
 // ─── provision_device (stub) ─────────────────────────────────────────────────
 
 pub async fn provision_device(
@@ -600,6 +626,70 @@ mod tests {
     fn test_validate_crlf_line_endings() {
         let config = "hostname Router1\r\ninterface GigabitEthernet0/1\r\n switchport mode access\r\nend\r\n";
         assert!(validate_config_content(config).is_ok());
+    }
+
+    // ── Stage 6a: normalize_config tests ────────────────────────────────────
+
+    #[test]
+    fn test_normalize_strips_last_config_change() {
+        let input = "hostname Router1\nLast configuration change at 12:34:56 UTC Mon Jan 1 2024\ninterface Gi0/1\nend\n";
+        let result = normalize_config(input);
+        assert!(!result.contains("Last configuration change"));
+        assert!(result.contains("hostname Router1"));
+    }
+
+    #[test]
+    fn test_normalize_strips_nvram_updated() {
+        let input = "hostname Router1\nNVRAM config last updated at 12:34:56 UTC\nend\n";
+        let result = normalize_config(input);
+        assert!(!result.contains("NVRAM config"));
+    }
+
+    #[test]
+    fn test_normalize_strips_no_config_change() {
+        let input = "hostname Router1\nNo configuration change since last restart\nend\n";
+        let result = normalize_config(input);
+        assert!(!result.contains("No configuration change"));
+    }
+
+    #[test]
+    fn test_normalize_strips_building_config() {
+        let input = "Building configuration...\nhostname Router1\nend\n";
+        let result = normalize_config(input);
+        assert!(!result.contains("Building configuration"));
+    }
+
+    #[test]
+    fn test_normalize_strips_current_config_header() {
+        let input = "Current configuration : 1234 bytes\nhostname Router1\nend\n";
+        let result = normalize_config(input);
+        assert!(!result.contains("Current configuration"));
+    }
+
+    #[test]
+    fn test_normalize_preserves_regular_lines() {
+        let input = "hostname Router1\ninterface GigabitEthernet0/1\n switchport mode access\nend\n";
+        let result = normalize_config(input);
+        assert!(result.contains("hostname Router1"));
+        assert!(result.contains("interface GigabitEthernet0/1"));
+        assert!(result.contains("end"));
+    }
+
+    #[test]
+    fn test_normalize_chains_with_aycfggen() {
+        // bare ! lines should be stripped by normalize_for_comparison
+        let input = "!\nhostname Router1\n!\ninterface Gi0/1\n!\nend\n";
+        let result = normalize_config(input);
+        assert!(!result.lines().any(|l| l.trim() == "!"));
+        assert!(result.contains("hostname Router1"));
+    }
+
+    #[test]
+    fn test_normalize_case_insensitive_headers() {
+        let input = "hostname Router1\nlast configuration change at noon\nBUILDING CONFIGURATION...\nend\n";
+        let result = normalize_config(input);
+        assert!(!result.contains("last configuration change"));
+        assert!(!result.contains("BUILDING CONFIGURATION"));
     }
 
     /// Test merge logic: both entries have None last_seen → first one kept.
