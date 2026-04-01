@@ -193,6 +193,63 @@ pub enum ProvisionError {
     },
 }
 
+// ─── Config fetch + sanity validation ────────────────────────────────────────
+
+pub(crate) fn validate_config_content(content: &str) -> Result<(), ProvisionError> {
+    // Non-empty check
+    if content.trim().is_empty() {
+        return Err(ProvisionError::ConfigSanityFailed {
+            detail: "content is empty".to_string(),
+        });
+    }
+
+    // Not HTML/XML check
+    let trimmed = content.trim();
+    let lower = content.to_lowercase();
+    if trimmed.starts_with('<') || lower.contains("<html") || lower.contains("<!doctype") {
+        return Err(ProvisionError::ConfigSanityFailed {
+            detail: "content appears to be HTML/XML".to_string(),
+        });
+    }
+
+    // Must contain hostname <something> (line starting with "hostname ")
+    if !content.lines().any(|l| l.starts_with("hostname ")) {
+        return Err(ProvisionError::ConfigSanityFailed {
+            detail: "missing 'hostname ' line".to_string(),
+        });
+    }
+
+    // Must contain at least one line starting with "interface "
+    if !content.lines().any(|l| l.starts_with("interface ")) {
+        return Err(ProvisionError::ConfigSanityFailed {
+            detail: "missing 'interface ' line".to_string(),
+        });
+    }
+
+    // Must contain at least one line that is exactly "end"
+    if !content.lines().any(|l| l == "end") {
+        return Err(ProvisionError::ConfigSanityFailed {
+            detail: "missing 'end' line".to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+pub(crate) async fn fetch_and_validate_config(url: &str) -> Result<String, ProvisionError> {
+    let resp = ayurl::get(url).await.map_err(|e| ProvisionError::ConfigFetchFailed {
+        url: url.to_string(),
+        detail: e.to_string(),
+    })?;
+    let text = resp.text().await.map_err(|e| ProvisionError::ConfigFetchFailed {
+        url: url.to_string(),
+        detail: e.to_string(),
+    })?;
+
+    validate_config_content(&text)?;
+    Ok(text)
+}
+
 // ─── provision_device (stub) ─────────────────────────────────────────────────
 
 pub async fn provision_device(
@@ -463,6 +520,80 @@ mod tests {
 
         let merged = merge_devices(vec![map1, map2]);
         assert_eq!(merged["DEV1"].last_ipv4.as_deref(), Some("10.0.0.1"));
+    }
+
+    // ── Stage 5: Config fetch + sanity validation tests ──────────────────────
+
+    #[test]
+    fn test_validate_valid_config() {
+        let config = "hostname Router1\ninterface GigabitEthernet0/1\n switchport mode access\nend\n";
+        assert!(validate_config_content(config).is_ok());
+    }
+
+    #[test]
+    fn test_validate_empty() {
+        assert!(matches!(
+            validate_config_content(""),
+            Err(ProvisionError::ConfigSanityFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn test_validate_html() {
+        let html = "<html><body>Not found</body></html>";
+        assert!(matches!(
+            validate_config_content(html),
+            Err(ProvisionError::ConfigSanityFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn test_validate_doctype() {
+        let html = "<!DOCTYPE html>\n<html>Error</html>";
+        assert!(matches!(
+            validate_config_content(html),
+            Err(ProvisionError::ConfigSanityFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn test_validate_missing_hostname() {
+        let config = "interface GigabitEthernet0/1\nend\n";
+        assert!(matches!(
+            validate_config_content(config),
+            Err(ProvisionError::ConfigSanityFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn test_validate_missing_interface() {
+        let config = "hostname Router1\nend\n";
+        assert!(matches!(
+            validate_config_content(config),
+            Err(ProvisionError::ConfigSanityFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn test_validate_missing_end() {
+        let config = "hostname Router1\ninterface GigabitEthernet0/1\n";
+        assert!(matches!(
+            validate_config_content(config),
+            Err(ProvisionError::ConfigSanityFailed { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_valid_config_from_file() {
+        let config = "hostname Router1\ninterface GigabitEthernet0/1\n switchport mode access\nend\n";
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("test_config_{}.cfg", rand::random::<u64>()));
+        std::fs::write(&path, config).unwrap();
+        let url = format!("file://{}", path.display());
+        let result = fetch_and_validate_config(&url).await;
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), config);
+        std::fs::remove_file(&path).ok();
     }
 
     /// Test merge logic: both entries have None last_seen → first one kept.
