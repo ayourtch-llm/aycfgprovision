@@ -1,19 +1,105 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+use indexmap::IndexMap;
+use tokio::sync::RwLock;
+use tokio::task::JoinHandle;
 
-#[derive(Debug)]
-pub struct AddressMapCache;
+// ─── AddressMapCache ─────────────────────────────────────────────────────────
 
-impl AddressMapCache {
-    pub async fn new(_urls: Vec<String>, _base_interval: std::time::Duration) -> Result<Self, ProvisionError> {
-        todo!()
-    }
-    pub async fn lookup(&self, _serial: &str) -> Option<aycallhome::Device> {
-        todo!()
-    }
-    pub async fn stop(&self) {
-        todo!()
+pub struct AddressMapCache {
+    data: Arc<RwLock<IndexMap<String, aycallhome::Device>>>,
+    stop_flag: Arc<AtomicBool>,
+    task_handle: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for AddressMapCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddressMapCache").finish()
     }
 }
+
+fn merge_devices(
+    maps: Vec<IndexMap<String, aycallhome::Device>>,
+) -> IndexMap<String, aycallhome::Device> {
+    let mut merged: IndexMap<String, aycallhome::Device> = IndexMap::new();
+    for map in maps {
+        for (serial, device) in map {
+            match merged.get(&serial) {
+                Some(existing) if existing.last_seen() >= device.last_seen() => {
+                    // keep existing — it's newer or equal
+                }
+                _ => {
+                    merged.insert(serial, device);
+                }
+            }
+        }
+    }
+    merged
+}
+
+async fn load_all_urls(urls: &[String]) -> IndexMap<String, aycallhome::Device> {
+    let mut maps = Vec::with_capacity(urls.len());
+    for url in urls {
+        let m = aycallhome::load_devices_ordered(url).await;
+        maps.push(m);
+    }
+    merge_devices(maps)
+}
+
+impl AddressMapCache {
+    pub async fn new(
+        urls: Vec<String>,
+        base_interval: Duration,
+    ) -> Result<Self, ProvisionError> {
+        // Initial load
+        let initial = load_all_urls(&urls).await;
+
+        let data = Arc::new(RwLock::new(initial));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        // Spawn background refresh task
+        let data_clone = Arc::clone(&data);
+        let stop_clone = Arc::clone(&stop_flag);
+        let urls_clone = urls.clone();
+
+        let task_handle = tokio::spawn(async move {
+            loop {
+                // Compute jittered interval: base + [0, base)
+                let jitter: f64 = rand::random::<f64>(); // 0.0..1.0
+                let sleep_dur = base_interval
+                    + Duration::from_secs_f64(base_interval.as_secs_f64() * jitter);
+
+                tokio::time::sleep(sleep_dur).await;
+
+                if stop_clone.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let fresh = load_all_urls(&urls_clone).await;
+                let mut guard = data_clone.write().await;
+                *guard = fresh;
+            }
+        });
+
+        Ok(Self {
+            data,
+            stop_flag,
+            task_handle: Some(task_handle),
+        })
+    }
+
+    pub async fn lookup(&self, serial: &str) -> Option<aycallhome::Device> {
+        let guard = self.data.read().await;
+        guard.get(serial).cloned()
+    }
+
+    pub async fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+    }
+}
+
+// ─── ProvisionParams ─────────────────────────────────────────────────────────
 
 #[derive(Debug)]
 pub struct ProvisionParams {
@@ -56,6 +142,8 @@ impl ProvisionParams {
     }
 }
 
+// ─── ProvisionResult ─────────────────────────────────────────────────────────
+
 #[derive(Debug)]
 pub enum ProvisionResult {
     AlreadyCurrent,
@@ -63,6 +151,8 @@ pub enum ProvisionResult {
     Success,
     Mismatch { diff: String },
 }
+
+// ─── ProvisionError ──────────────────────────────────────────────────────────
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProvisionError {
@@ -100,15 +190,53 @@ pub enum ProvisionError {
     },
 }
 
+// ─── provision_device (stub) ─────────────────────────────────────────────────
+
 pub async fn provision_device(
     params: ProvisionParams,
 ) -> Result<ProvisionResult, ProvisionError> {
     todo!("Not yet implemented")
 }
 
+// ─── Tests ───────────────────────────────────────────────────────────────────
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{DateTime, Utc};
+
+    // ── Helper: write a Vec<Device> to a temp file and return a file:// URL ──
+
+    fn make_device(
+        serial: &str,
+        ipv4: Option<&str>,
+        ipv6: Option<&str>,
+        last_seen_ipv4: Option<DateTime<Utc>>,
+        last_seen_ipv6: Option<DateTime<Utc>>,
+    ) -> aycallhome::Device {
+        aycallhome::Device {
+            serial: serial.to_string(),
+            version: None,
+            hostname: None,
+            model: None,
+            token: None,
+            last_ipv4: ipv4.map(|s| s.to_string()),
+            last_ipv6: ipv6.map(|s| s.to_string()),
+            last_seen_ipv4,
+            last_seen_ipv6,
+            first_seen: None,
+        }
+    }
+
+    fn write_temp_devices(devices: &[aycallhome::Device]) -> String {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("test_devices_{}.json", rand::random::<u64>()));
+        let json = serde_json::to_string(devices).unwrap();
+        std::fs::write(&path, &json).unwrap();
+        format!("file://{}", path.display())
+    }
+
+    // ── Stage 3 tests (kept, adapted for new struct) ─────────────────────────
 
     #[test]
     fn test_provision_error_display() {
@@ -130,9 +258,13 @@ mod tests {
         };
     }
 
-    #[test]
-    fn test_provision_params_new_defaults() {
-        let cache = Arc::new(AddressMapCache);
+    #[tokio::test]
+    async fn test_provision_params_new_defaults() {
+        let cache = Arc::new(
+            AddressMapCache::new(vec![], Duration::from_secs(3600))
+                .await
+                .unwrap(),
+        );
         let params = ProvisionParams::new(
             "FOC123".to_string(),
             "http://example.com/config.cfg".to_string(),
@@ -192,5 +324,161 @@ mod tests {
             }
         }
         assert!(has_duplicate);
+    }
+
+    // ── Stage 4: AddressMapCache tests ───────────────────────────────────────
+
+    /// Test 1: Load from a file:// URL → devices found by serial via lookup().
+    #[tokio::test]
+    async fn test_cache_load_from_file_url() {
+        let now = Utc::now();
+        let devices = vec![
+            make_device("SN-A", Some("10.0.0.1"), None, Some(now), None),
+            make_device("SN-B", None, Some("::1"), None, Some(now)),
+        ];
+        let url = write_temp_devices(&devices);
+
+        let cache = AddressMapCache::new(vec![url], Duration::from_secs(3600))
+            .await
+            .unwrap();
+
+        let found_a = cache.lookup("SN-A").await;
+        assert!(found_a.is_some(), "SN-A should be found");
+        assert_eq!(found_a.unwrap().last_ipv4.as_deref(), Some("10.0.0.1"));
+
+        let found_b = cache.lookup("SN-B").await;
+        assert!(found_b.is_some(), "SN-B should be found");
+        assert_eq!(found_b.unwrap().last_ipv6.as_deref(), Some("::1"));
+
+        cache.stop().await;
+    }
+
+    /// Test 2: Duplicate serials across two sources → latest last_seen() wins.
+    #[tokio::test]
+    async fn test_cache_merge_latest_wins() {
+        let older = Utc::now() - chrono::Duration::hours(1);
+        let newer = Utc::now();
+
+        // Source 1: SN-DUP with older timestamp
+        let url1 = write_temp_devices(&[make_device(
+            "SN-DUP",
+            Some("10.0.0.1"),
+            None,
+            Some(older),
+            None,
+        )]);
+
+        // Source 2: SN-DUP with newer timestamp and different IP
+        let url2 = write_temp_devices(&[make_device(
+            "SN-DUP",
+            Some("10.0.0.2"),
+            None,
+            Some(newer),
+            None,
+        )]);
+
+        let cache = AddressMapCache::new(vec![url1, url2], Duration::from_secs(3600))
+            .await
+            .unwrap();
+
+        let found = cache.lookup("SN-DUP").await;
+        assert!(found.is_some());
+        // The newer one (10.0.0.2) should win
+        assert_eq!(
+            found.unwrap().last_ipv4.as_deref(),
+            Some("10.0.0.2"),
+            "newer timestamp should win"
+        );
+
+        cache.stop().await;
+    }
+
+    /// Test 3: lookup for unknown serial → None.
+    #[tokio::test]
+    async fn test_cache_lookup_unknown_serial() {
+        let url = write_temp_devices(&[make_device("SN-EXISTS", Some("10.0.0.1"), None, None, None)]);
+
+        let cache = AddressMapCache::new(vec![url], Duration::from_secs(3600))
+            .await
+            .unwrap();
+
+        let result = cache.lookup("SN-MISSING").await;
+        assert!(result.is_none(), "unknown serial should return None");
+
+        cache.stop().await;
+    }
+
+    /// Test 4: After stop(), the cache still works for lookups.
+    #[tokio::test]
+    async fn test_cache_lookup_still_works_after_stop() {
+        let now = Utc::now();
+        let url = write_temp_devices(&[make_device("SN-STOP", Some("192.168.1.1"), None, Some(now), None)]);
+
+        let cache = AddressMapCache::new(vec![url], Duration::from_secs(3600))
+            .await
+            .unwrap();
+
+        // Stop the background task
+        cache.stop().await;
+
+        // Data should still be accessible
+        let found = cache.lookup("SN-STOP").await;
+        assert!(found.is_some(), "data should persist after stop()");
+        assert_eq!(found.unwrap().last_ipv4.as_deref(), Some("192.168.1.1"));
+    }
+
+    /// Test 5: Empty URL list → cache works, lookup always returns None.
+    #[tokio::test]
+    async fn test_cache_empty_urls() {
+        let cache = AddressMapCache::new(vec![], Duration::from_secs(3600))
+            .await
+            .unwrap();
+
+        let result = cache.lookup("ANY-SERIAL").await;
+        assert!(result.is_none(), "empty URL list → lookup returns None");
+
+        cache.stop().await;
+    }
+
+    /// Test the merge logic directly: older entry should not replace newer one.
+    #[test]
+    fn test_merge_devices_older_does_not_replace_newer() {
+        let older = Utc::now() - chrono::Duration::hours(2);
+        let newer = Utc::now();
+
+        let mut map1: IndexMap<String, aycallhome::Device> = IndexMap::new();
+        map1.insert(
+            "DEV1".to_string(),
+            make_device("DEV1", Some("10.0.0.1"), None, Some(newer), None),
+        );
+
+        let mut map2: IndexMap<String, aycallhome::Device> = IndexMap::new();
+        map2.insert(
+            "DEV1".to_string(),
+            make_device("DEV1", Some("10.0.0.99"), None, Some(older), None),
+        );
+
+        let merged = merge_devices(vec![map1, map2]);
+        assert_eq!(merged["DEV1"].last_ipv4.as_deref(), Some("10.0.0.1"));
+    }
+
+    /// Test merge logic: both entries have None last_seen → first one kept.
+    #[test]
+    fn test_merge_devices_none_timestamps_first_wins() {
+        let mut map1: IndexMap<String, aycallhome::Device> = IndexMap::new();
+        map1.insert(
+            "DEV2".to_string(),
+            make_device("DEV2", Some("1.1.1.1"), None, None, None),
+        );
+
+        let mut map2: IndexMap<String, aycallhome::Device> = IndexMap::new();
+        map2.insert(
+            "DEV2".to_string(),
+            make_device("DEV2", Some("2.2.2.2"), None, None, None),
+        );
+
+        let merged = merge_devices(vec![map1, map2]);
+        // None >= None is true for Option<DateTime> comparison, so existing is kept
+        assert_eq!(merged["DEV2"].last_ipv4.as_deref(), Some("1.1.1.1"));
     }
 }
