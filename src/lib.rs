@@ -213,21 +213,21 @@ pub(crate) fn validate_config_content(content: &str) -> Result<(), ProvisionErro
     }
 
     // Must contain hostname <something> (line starting with "hostname ")
-    if !content.lines().any(|l| l.starts_with("hostname ")) {
+    if !content.lines().any(|l| l.trim_end().starts_with("hostname ")) {
         return Err(ProvisionError::ConfigSanityFailed {
             detail: "missing 'hostname ' line".to_string(),
         });
     }
 
     // Must contain at least one line starting with "interface "
-    if !content.lines().any(|l| l.starts_with("interface ")) {
+    if !content.lines().any(|l| l.trim_end().starts_with("interface ")) {
         return Err(ProvisionError::ConfigSanityFailed {
             detail: "missing 'interface ' line".to_string(),
         });
     }
 
     // Must contain at least one line that is exactly "end"
-    if !content.lines().any(|l| l == "end") {
+    if !content.lines().any(|l| l.trim_end() == "end") {
         return Err(ProvisionError::ConfigSanityFailed {
             detail: "missing 'end' line".to_string(),
         });
@@ -594,6 +594,12 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), config);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_validate_crlf_line_endings() {
+        let config = "hostname Router1\r\ninterface GigabitEthernet0/1\r\n switchport mode access\r\nend\r\n";
+        assert!(validate_config_content(config).is_ok());
     }
 
     /// Test merge logic: both entries have None last_seen → first one kept.
