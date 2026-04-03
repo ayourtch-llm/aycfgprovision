@@ -12,7 +12,7 @@ name = "aycfgprovision"
 path = "src/main.rs"
 
 [dependencies]
-ayclic = { path = "../ayclic" }
+ayclic = { path = "../ayclic/ayclic" }
 aycallhome = { path = "../aycallhome" }
 ayurl = { path = "../ayurl" }
 aycfggen = { path = "../aycfggen" }
