@@ -12,11 +12,11 @@ name = "aycfgprovision"
 path = "src/main.rs"
 
 [dependencies]
-ayclic = { path = "/home/ayourtch/ayourtch/rust/ayclic/ayclic" }
-aycallhome = { path = "/home/ayourtch/ayourtch/rust/aycallhome" }
-ayurl = { path = "/home/ayourtch/ayourtch/rust/ayurl" }
-aycfggen = { path = "/home/ayourtch/ayourtch/rust/aycfggen" }
-ayping = { path = "/home/ayourtch/ayourtch/rust/ayping" }
+ayclic = { path = "../ayclic" }
+aycallhome = { path = "../aycallhome" }
+ayurl = { path = "../ayurl" }
+aycfggen = { path = "../aycfggen" }
+ayping = { path = "../ayping" }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
